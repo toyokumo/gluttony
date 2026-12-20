@@ -5,7 +5,7 @@ test:
 .PHONY: lint
 lint:
 	cljstyle check
-	clj-kondo --parallel --lint src/ --config '{:output {:pattern "::{{level}} file={{filename}},line={{row}},col={{col}}::{{message}}"}}'
+	clj-kondo --parallel --lint src/ test/ --config '{:output {:pattern "::{{level}} file={{filename}},line={{row}},col={{col}}::{{message}}"}}'
 
 .PHONY: install
 install:

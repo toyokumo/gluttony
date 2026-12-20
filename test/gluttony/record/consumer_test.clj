@@ -1,7 +1,7 @@
 (ns gluttony.record.consumer-test
   (:require
    [clojure.core.async :as a]
-   [clojure.test :refer :all]
+   [clojure.test :refer [deftest is testing use-fixtures]]
    [gluttony.protocols :as p]
    [gluttony.record.consumer :as consumer :refer [new-consumer]]
    [gluttony.test-helper :refer [client test-client-fixture]]))
@@ -12,7 +12,7 @@
   (testing "Check pre condition work"
     (is (thrown? AssertionError
           (new-consumer {:queue-url ""
-                         :consume (fn [m r r'])
+                         :consume (fn [_ _ _])
                          :client client
                          :num-workers 1
                          :num-receivers 1

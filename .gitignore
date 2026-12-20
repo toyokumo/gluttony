@@ -1,15 +1,24 @@
+# Build artifacts
 /target
-/classes
-/checkouts
-profiles.clj
 pom.xml
-pom.xml.asc
 *.jar
 *.class
-/.lein-*
-/.nrepl-port
-.hgignore
-.hg/
-.idea/
-gluttony.iml
+
+# Clojure CLI
 .cpcache
+
+# REPL
+/.nrepl-port
+
+# Linter / language server caches
+.clj-kondo/.cache
+.lsp/.cache
+
+# Editors
+.idea/
+*.iml
+.vscode/
+.calva/
+
+# OS
+.DS_Store

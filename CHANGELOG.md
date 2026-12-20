@@ -35,7 +35,7 @@ And add api packages `com.cognitect.aws/api`, `com.cognitect.aws/endpoints` and 
 ### Added
 * AWS API clients other than [aws-api](https://github.com/cognitect-labs/aws-api) (`com.cognitect.aws/api`) are now available.
 ** [aws-api](https://github.com/cognitect-labs/aws-api) is still available as `gluttony.record.cognitect-sqs-client`.
-** [AWS SDK for Java 2.0](https://github.com/aws/aws-sdk-java-v2) is available as `gluttony.record.aws-sdk-client`.
+** [AWS SDK for Java 2.0](https://github.com/aws/aws-sdk-java-v2) is available as `gluttony.record.aws-sqs-client`.
 ** If you want to use other clients, you can implement `gluttony.protocols/ISqsClient`.
 
 ## 0.5.106

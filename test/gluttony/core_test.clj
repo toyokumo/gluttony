@@ -2,9 +2,9 @@
   (:require
    [clojure.core.async :as a]
    [clojure.edn :as edn]
-   [clojure.test :refer :all]
+   [clojure.test :refer [deftest is testing use-fixtures]]
    [clojure.tools.logging :as log]
-   [gluttony.core :refer :all]
+   [gluttony.core :refer [start-consumer start-receivers stop-consumer stop-receivers]]
    [gluttony.test-helper :as th])
   (:import
    (gluttony.record.consumer
