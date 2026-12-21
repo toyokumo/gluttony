@@ -72,9 +72,9 @@ such as the number of worker processes, long polling duration and so on.
 See [API docs](https://cljdoc.org/d/toyokumo/gluttony/CURRENT) for detail.
 
 ### Heartbeat
-If you don't know how long it takes to process a message, pass `:hearbeat` and `:heartbeat-timeout` options.
+If you don't know how long it takes to process a message, pass `:heartbeat` and `:heartbeat-timeout` options.
 
-Then Gluttony extends the message visibility per `:hearbeat` seconds to `:hearbeat + 1` seconds.
+Then Gluttony extends the message visibility per `:heartbeat` seconds to `:heartbeat + 1` seconds.
 (Extended seconds is configurable by `:visibility-timeout-in-heartbeat` option)
 
 See [AWS documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/working-with-messages.html) 
@@ -86,16 +86,34 @@ and it provides nice APIs and work as intended. Gluttony use it as reference so 
 
 Gluttony deffer from Squeedo in following points.
 
-First, Gluttony only uses asynchronous http requests with aws-api, which uses Jetty http client internally,
-but Squeedo depends on [AmazonSQS](https://docs.aws.amazon.com/AWSJavaSDK/latest/javadoc/index.html) interface
+First, Gluttony only uses asynchronous http requests, through either `SqsAsyncClient` of AWS SDK for Java 2.0
+or aws-api, but Squeedo depends on [AmazonSQS](https://docs.aws.amazon.com/AWSJavaSDK/latest/javadoc/index.html) interface
 instead of [AmazonSQSAsync](https://docs.aws.amazon.com/AWSJavaSDK/latest/javadoc/index.html) and
 doesn't depend on AWS SDK Ver2 but Ver1.11.
 
 Second, Gluttony does focus on being as a consumer, so doesn't have APIs such as creating a new queue
 or setting attributes.
 
-## Test
-You may have to fix `dev-resources/test-config.edn`.
+## Development
+### Requirements
+* JDK, [Clojure CLI](https://clojure.org/guides/install_clojure), [clj-kondo](https://github.com/clj-kondo/clj-kondo) and [cljstyle](https://github.com/greglook/cljstyle).
+  If you use [mise](https://mise.jdx.dev/), `mise install` installs the versions written in `mise.toml`.
+* Docker, to run [ElasticMQ](https://github.com/softwaremill/elasticmq) as a local SQS.
+
+### Test
+```shell
+make docker-up   # start ElasticMQ on localhost:9324
+make test
+make docker-down
+```
+
+The tests use the queue and the endpoint written in `dev-resources/test-config.edn`.
+You can change the queue name with the `FIFO_QUEUE_NAME` environment variable.
+
+### Lint
+```shell
+make lint
+```
 
 ## License
 

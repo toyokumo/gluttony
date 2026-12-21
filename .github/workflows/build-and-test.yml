@@ -25,7 +25,7 @@ jobs:
 
       - uses: DeLaGuardo/setup-clojure@master
         with:
-          cli: latest
+          cli: '1.12.8.1686'
           cljstyle: '0.17.642'
           clj-kondo: '2026.08.04'
 

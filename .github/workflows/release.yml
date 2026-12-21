@@ -20,7 +20,7 @@ jobs:
 
       - uses: DeLaGuardo/setup-clojure@master
         with:
-          cli: latest
+          cli: '1.12.8.1686'
 
       - name: Show versions
         run: |

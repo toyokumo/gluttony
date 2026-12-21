@@ -61,12 +61,17 @@
                     (constantly (cognitect-client/make-client cognitect-client)))
     (alter-var-root #'aws-client
                     (constantly (aws-client/make-client aws-client)))
-    (f)
-    (aws/stop cognitect-client)))
+    (try
+      (f)
+      (finally
+        (aws/stop cognitect-client)
+        ;; Release the connection pool and the event loop threads of the SDK client
+        (.close ^SqsAsyncClient aws-client)))))
 
 (defn start-logging-fixture [f]
   (unilog/start-logging! {:level :debug
-                          :overrides {"org.eclipse.jetty" :info}})
+                          :overrides {"io.netty" :info
+                                      "software.amazon.awssdk" :info}})
   (f))
 
 (defn wait-chan
