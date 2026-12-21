@@ -420,6 +420,56 @@
   []
   (filter #(contains? #{:warn :error} (:level %)) (the-log)))
 
+(deftest blocking-consume-test
+  (testing "The consume function can perform blocking operations"
+    (let [calls (atom init-calls)
+          raised (atom [])
+          consumer (start-fake-consumer
+                    (fake-client calls ["m0"])
+                    (fn [message respond raise]
+                      (try
+                        (a/<!! (a/timeout 10))
+                        (respond)
+                        (catch Throwable e
+                          (swap! raised conj [message e])
+                          (raise)))))]
+      (is (true? (wait-until #(seq (:deleted @calls)))))
+      (is (= ["m0"] (:deleted @calls)))
+      (is (= [] @raised))
+      (p/-stop consumer)))
+
+  (testing "A worker does not take the next message until the consume function returns"
+    (let [calls (atom init-calls)
+          started (atom [])
+          gate (CountDownLatch. 1)
+          consumer (start-fake-consumer
+                    (fake-client calls ["m0" "m1" "m2" "m3"])
+                    (fn [message respond _]
+                      (swap! started conj message)
+                      (.await gate)
+                      (respond))
+                    {:num-workers 2})]
+      (is (true? (wait-until #(= 2 (count @started)))))
+      ;; gives the workers time to take more messages if they could
+      (a/<!! (a/timeout 200))
+      (is (= 2 (count @started)))
+      (.countDown gate)
+      (is (true? (wait-until #(= 4 (count (:deleted @calls))))))
+      (p/-stop consumer)))
+
+  (testing "An exception thrown by the consume function is caught and the message is raised"
+    (with-log
+      (let [calls (atom init-calls)
+            consumer (start-fake-consumer
+                      (fake-client calls ["m0"])
+                      (fn [_ _ _]
+                        (throw (ex-info "failed to consume" {}))))]
+        (is (true? (wait-until #(seq (:visibility @calls)))))
+        (is (= [] (:deleted @calls)))
+        (is (logged? logger-ns :error [Exception "failed to consume"]
+                     #"The consume function threw an exception for message-id:m0"))
+        (p/-stop consumer)))))
+
 (deftest error-log-test
   (testing "An error of receive-message is logged"
     (with-log
