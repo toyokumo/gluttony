@@ -4,7 +4,10 @@
    [clojure.test :refer [deftest is testing use-fixtures]]
    [gluttony.protocols :as p]
    [gluttony.record.consumer :as consumer :refer [new-consumer]]
-   [gluttony.test-helper :refer [client test-client-fixture]]))
+   [gluttony.test-helper :refer [client test-client-fixture]])
+  (:import
+   (java.util.concurrent
+    CountDownLatch)))
 
 (use-fixtures :once test-client-fixture)
 
@@ -344,3 +347,37 @@
           "buffered messages are not consumed")
       (is (= ["m0"] (:deleted @calls))
           "the message being consumed can still be responded"))))
+
+(deftest respond-and-raise-concurrently-test
+  (testing "Only one sign is taken even if respond and raise are called at the same time"
+    (let [num-signs 10
+          num-threads 8
+          client (reify p/ISqsClient
+                   (receive-message [_ _] (a/go {:messages nil :error nil}))
+                   (delete-message [_ _] (a/go {:error nil}))
+                   (change-message-visibility [_ _] (a/go {:error nil}))
+                   (get-message-id [_ message] message)
+                   (get-recipient-handle [_ message] message)
+                   (stop [_]))
+          remaining-signs (fn []
+                            (let [consume-chan (a/chan num-signs)
+                                  consumer {:client client
+                                            :queue-url "https://ap..."
+                                            :consume-chan consume-chan}
+                                  p (promise)
+                                  start (CountDownLatch. 1)
+                                  threads (mapv (fn [i]
+                                                  (a/thread
+                                                    (.await start)
+                                                    (a/<!! (if (even? i)
+                                                             (#'consumer/respond* consumer p "message")
+                                                             (#'consumer/raise* consumer p "message")))))
+                                                (range num-threads))]
+                              (dotimes [_ num-signs]
+                                (a/>!! consume-chan :consuming))
+                              (.countDown start)
+                              (run! a/<!! threads)
+                              (a/close! consume-chan)
+                              (count (a/<!! (a/into [] consume-chan)))))]
+      (is (= #{(dec num-signs)}
+             (set (repeatedly 500 remaining-signs)))))))

@@ -4,6 +4,7 @@
 ### Fixed
 * Fixed receivers not stopping when `stop-consumer` is called after `stop-receivers`.
 * Fixed messages left in the local buffer being consumed after `stop-consumer` is called.
+* Fixed `respond` and `raise` taking extra signs of `:consume-limit` when they are called at the same time for a message.
 
 ### Changed
 * `stop-consumer` sets the visibility timeout of messages left in the local buffer to 0,

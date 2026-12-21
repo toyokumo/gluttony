@@ -131,11 +131,12 @@
 
 (defn- respond*
   [{:keys [client queue-url consume-chan]} p message]
-  (let [already-realized? (realized? p)]
-    (deliver p :respond)
+  ;; deliver returns nil if the promise is already delivered, so only one caller sees true
+  ;; even if respond and raise are called at the same time.
+  (let [first-call? (some? (deliver p :respond))]
     (a/go
       (when (and consume-chan
-                 (not already-realized?))
+                 first-call?)
         ;; takes a sign and make a space in which next consume can work
         (a/<! consume-chan)
         (log/debugf "takes a sign of message-id:%s" (p/get-message-id client message)))
@@ -144,11 +145,12 @@
 
 (defn- raise*
   [{:keys [client queue-url consume-chan]} p message & [retry-delay]]
-  (let [already-realized? (realized? p)]
-    (deliver p :raise)
+  ;; deliver returns nil if the promise is already delivered, so only one caller sees true
+  ;; even if respond and raise are called at the same time.
+  (let [first-call? (some? (deliver p :raise))]
     (a/go
       (when (and consume-chan
-                 (not already-realized?))
+                 first-call?)
         ;; takes a sign and make a space in which next consume can work
         (a/<! consume-chan)
         (log/debugf "takes a sign of message-id:%s" (p/get-message-id client message)))
