@@ -1,6 +1,8 @@
 # Change Log
 
 ## [Unreleased]
+
+## 0.7.177
 ### Fixed
 * Fixed the API documents not being built on cljdoc. The dependencies of the SQS clients are written to `pom.xml`
   as optional dependencies, which are not transitive, so you still need to add them by yourself.
