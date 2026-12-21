@@ -10,6 +10,7 @@
   so the client gives up a request which does not return in the long polling duration + 30 seconds and returns an error.
   Messages received after that are released.
 * Fixed a receiver calling `receive-message` repeatedly without any delay when the channel is closed without a result.
+* `gluttony.record.aws-sqs-client`: `receive-message` returned `:message` instead of `:messages` on an error.
 
 ### Changed
 * Errors which used to be ignored silently are logged now.
@@ -19,6 +20,8 @@
 * `stop-consumer` sets the visibility timeout of messages left in the local buffer to 0,
   so that they can be received again immediately. It blocks until those requests are completed (10 seconds at most),
   so it must not be called inside a `go` block any more.
+* `gluttony.record.aws-sqs-client`: `:error` is the exception thrown by AWS SDK (e.g. `SqsException`, `SdkClientException`),
+  not the `java.util.concurrent.CompletionException` wrapping it.
 
 ## 0.6.142
 ### Fixed
