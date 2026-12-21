@@ -84,6 +84,12 @@
 
 
 (defn make-client
+  "Makes a client of AWS SQS using AWS SDK for Java 2.x.
+
+   api-client - an instance of software.amazon.awssdk.services.sqs.SqsAsyncClient.
+                Gluttony doesn't close it, so close it by yourself.
+                If it is not given, a client is created by (SqsAsyncClient/create)
+                and closed when the consumer is stopped."
   ([]
    (make-client nil))
   ([api-client]

@@ -88,6 +88,11 @@
       (aws/stop client))))
 
 (defn make-client
+  "Makes a client of AWS SQS using aws-api.
+
+   api-client - a client of aws-api for SQS, which is created by (cognitect.aws.client.api/client {:api :sqs}).
+                Gluttony doesn't stop it, so stop it by yourself.
+                If it is not given, a client is created and stopped when the consumer is stopped."
   ([]
    (make-client nil))
   ([api-client]

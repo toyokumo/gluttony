@@ -7,68 +7,79 @@
     Consumer)))
 
 (defn start-consumer
-  "Creates a consumer and run it.
+  "Creates a consumer and runs it.
 
-   The consumer mainly run two type of processes based on core.async/go-loop.
+   The consumer runs two types of processes based on core.async/go-loop.
 
    1. Receiver
-   Receiver receives messages from AWS SQS and push them into a local buffer, core.async/channel,
+   A receiver receives messages from AWS SQS and pushes them into a local buffer, a core.async channel,
    as quickly as possible up to the configured buffer size.
 
    2. Worker
-   Worker takes a message which the receivers push and invokes the consume function which you pass
-   as the argument.
+   A worker takes a message which the receivers push and invokes the consume function which you pass
+   as the argument. It doesn't take the next message until the consume function returns.
 
-   The client MUST call stop-consumer when you no longer want to process messages.
+   You MUST call stop-consumer when you no longer want to process messages.
 
    Input:
-    queue-url - the url of an AWS SQS queue used as the producer.
-    consume - consume is a function that takes three arguments:
-              1. a 'message' is a record of gluttony.record.message/SQSMessage which contains the
-              body of the sqs message.
-              2. a function when it MUST be invoked when the consume success. it takes no arguments.
-              3. a function when it MUST be invoked when the consume fail. it takes zero or one
-              argument. the argument decides how long to delay in seconds for retrying. 0 to 43200.
-              Maximum: 12 hours. when you pass no delay time, retrying as soon as possible.
+    queue-url - the url of an AWS SQS queue.
+    consume - a function that takes three arguments:
+              1. a message, which is what the client received.
+                 software.amazon.awssdk.services.sqs.model.Message with gluttony.record.aws-sqs-client,
+                 and a map whose keys are kebab-case keywords (e.g. :body, :message-id) with
+                 gluttony.record.cognitect-sqs-client.
+              2. respond, a function which MUST be invoked when the consume succeeds. It takes no arguments
+                 and deletes the message.
+              3. raise, a function which MUST be invoked when the consume fails. It takes zero or one
+                 argument, which decides how long to delay in seconds for retrying. 0 to 43200 (12 hours).
+                 When you pass no delay time, the message is retried as soon as possible.
               like this:
               (defn consume [message respond raise]
                 (let [success? (...your computation uses the message...)]
                   (if success?
                     (respond)
                     (raise 10))))
+              The consume function is called in a thread of clojure.core.async/thread, not in a go block,
+              so it may perform blocking operations.
+              If it throws an exception, the exception is logged and raise is invoked.
     client - An instance of gluttony.protocols/ISqsClient.
+             See gluttony.record.aws-sqs-client/make-client and gluttony.record.cognitect-sqs-client/make-client.
 
    Optional arguments:
-    :num-workers                     - the number of workers processing messages concurrently.
-                                       default: (Runtime/availableProcessors) - 1
+    :num-workers                     - the number of workers, which is the limit of the number of consume
+                                       functions running at the same time.
+                                       default: (Runtime/availableProcessors) - 1, at least 1
+                                       Set a bigger number when the consume function mostly waits for I/O.
     :num-receivers                   - the number of receivers polling from sqs.
-                                       default: (num-workers / 10) because each receiver is able to receive
+                                       default: (num-workers / 10) rounded down, at least 1,
+                                                because each receiver is able to receive
                                                 up to 10 messages at a time.
     :message-channel-size            - the number of messages to prefetch from sqs.
                                        default: 20 * num-receivers
     :receive-limit                   - the number of messages to receive at a time. 1 to 10.
                                        default: 10
     :consume-limit                   - the number of processing messages at the same time. 0 to 1024
-                                       If the consume run asynchronously, for instance inside go block,
+                                       A message is being processed until respond or raise is invoked for it.
+                                       If the consume function returns before the process is done,
+                                       for instance by running it inside a go block,
                                        you may want to use this option.
-                                       default: 0, which means gluttony doesn't care about how many message
+                                       default: 0, which means gluttony doesn't care about how many messages
                                        are processed simultaneously.
     :long-polling-duration           - the duration (in seconds) for which the call waits for a message to
                                        arrive in the queue before returning. 0 to 20.
                                        default: 20
-    :exceptional-poll-delay-ms       - when an Exception is received while polling, receiver wait for the
+    :exceptional-poll-delay-ms       - when an error occurs while polling, a receiver waits for the
                                        number of ms until polling again.
                                        default: 10000 (10 seconds).
-    :heartbeat                       - the duration (in seconds) for which the consumer extends message
-                                       visibility if the message is being processed. 1 to 43199.
+    :heartbeat                       - the interval (in seconds) at which the consumer extends the visibility
+                                       timeout of a message, from when it is received until respond or raise
+                                       is invoked for it. 1 to 43199.
                                        default: nil
                                        If it isn't set, heartbeat doesn't work.
                                        If it's set, :heartbeat-timeout is required.
                                        Refer to AWS documents for more detail: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/working-with-messages.html
-                                       If you set this option and :consume-limit, recommend to make
-                                       :consume-limit bigger than :message-channel-size so as not to block
-                                       heartbeat requests.
-    :heartbeat-timeout               - the timeout (in seconds) of heartbeat.
+    :heartbeat-timeout               - the timeout (in seconds) of heartbeat, counted from when the message is
+                                       received, including the time for which it waits in the local buffer.
                                        If your consume function doesn't call respond or raise within heartbeat
                                        timeout, the consumer doesn't extend message visibility any more.
                                        2 to 43200.
@@ -78,7 +89,7 @@
                                        default: :heartbeat + 1
                                        :visibility-timeout-in-heartbeat must be longer than :heartbeat.
    Output:
-    a instance of gluttony.record.consumer.Consumer"
+    an instance of gluttony.record.consumer.Consumer"
   ^Consumer [queue-url consume client & [opts]]
   (let [num-workers (or (:num-workers opts)
                         (max 1 (dec (.availableProcessors (Runtime/getRuntime)))))
@@ -114,23 +125,28 @@
     (p/-start consumer)))
 
 (defn stop-consumer
-  "Takes a consumer created by start-consumer and stop all processes and the client if it is not
+  "Takes a consumer created by start-consumer and stops all processes and the client if it is not
    given by you. This should be called to stop consuming messages.
 
    Messages which are already received but not passed to the consume function yet are not consumed.
    Their visibility timeout is set to 0 so that they can be received again immediately.
    This function blocks until those requests are completed, 10 seconds at most.
-   Because of that, it MUST NOT be called inside a go block."
+   Because of that, it MUST NOT be called inside a go block.
+
+   It doesn't wait for the consume functions in progress, and doesn't cancel the long polling in progress.
+   Messages which a long polling receives after the client is stopped stay invisible until their visibility
+   timeout. To prevent that, call stop-receivers and wait for :long-polling-duration seconds before this."
   [^Consumer consumer]
   (p/-stop consumer))
 
 (defn stop-receivers
-  "Stop fetching messages from AWS SQS.
-  WARN: Receivers during long-polling are not canceled."
+  "Stops fetching messages from AWS SQS. start-receivers makes the receivers fetch again.
+  WARN: The long polling in progress is not canceled, so messages may still be received
+  for :long-polling-duration seconds after this is called."
   [^Consumer consumer]
   (p/-disable-receivers consumer))
 
 (defn start-receivers
-  "Start fetching messages from AWS SQS."
+  "Starts fetching messages from AWS SQS again after stop-receivers."
   [^Consumer consumer]
   (p/-enable-receivers consumer))

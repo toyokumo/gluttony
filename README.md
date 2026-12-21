@@ -9,107 +9,126 @@ You can use this library with Standard queue but it is almost designed for FIFO 
 [![Clojars Project](https://img.shields.io/clojars/v/toyokumo/gluttony.svg)](https://clojars.org/toyokumo/gluttony)
 
 ## Installation
-To install, add the following to your project `:dependencies`:
+Add gluttony to your dependencies:
 
 [![Clojars Project](https://clojars.org/toyokumo/gluttony/latest-version.svg)](https://clojars.org/toyokumo/gluttony)
 
-Gluttony doesn't depend on a specific AWS client library,
-so add the dependencies of the SQS client you use as well.
+Gluttony doesn't depend on a specific AWS client library, so add the dependencies of the SQS client you use as well.
 
 | SQS client | Namespace | Dependencies to add |
 |---|---|---|
-| [AWS SDK for Java 2.0](https://github.com/aws/aws-sdk-java-v2) | `gluttony.record.aws-sqs-client` | `software.amazon.awssdk/sqs` |
-| [aws-api](https://github.com/cognitect-labs/aws-api) | `gluttony.record.cognitect-sqs-client` | `com.cognitect.aws/api`, `com.cognitect.aws/endpoints`, `com.cognitect.aws/sqs` and `camel-snake-kebab/camel-snake-kebab` |
+| [AWS SDK for Java 2.x](https://github.com/aws/aws-sdk-java-v2) (recommended) | `gluttony.record.aws-sqs-client` | `software.amazon.awssdk/sqs` |
+| [aws-api](https://github.com/cognitect-labs/aws-api) (legacy) | `gluttony.record.cognitect-sqs-client` | `com.cognitect.aws/api`, `com.cognitect.aws/endpoints`, `com.cognitect.aws/sqs` and `camel-snake-kebab/camel-snake-kebab` |
 
 ## Usage
-### Basis
-Gluttony mainly offer two APIs, `start-consumer` and `stop-consumer`.
-
-`start-consumer` makes a consumer instance.
-It has some `go-loop` processes internally and they receive messages from AWS SQS
-and invoke your `consume` function.
-
-`stop-consumer` takes a consumer created by `start-consumer`, and stop all processes and the client
-if you don't provide it.
-
-After calling `stop-consumer`, the consumer doesn't make a new `consume` function call.
-Messages which are already received but not consumed yet are returned to the queue
-by setting their visibility timeout to 0.
-`stop-consumer` blocks until those requests are completed (10 seconds at most),
-so don't call it inside a `go` block.
-
-However, it doesn't immediately stop long polling access to AWS SQS.
-If the client is already stopped when long polling returns, the acquired messages can't be returned
-and become "invisible messages" until the visibility timeout elapses.
-
-To prevent that, call `stop-receivers` before calling `stop-consumer` and wait for the number of seconds specified by `long-polling` option (default: 20).
-
 ```clojure
-(require '[clojure.core.async :as a]
-         '[gluttony.core :as gluttony]
+(require '[gluttony.core :as gluttony]
          '[gluttony.record.aws-sqs-client :as g.client])
 
 (defn consume
-  "Your consume function takes three arguments.
-  `message` is a instance received from SQS.
-  You MUST call `respond` which is 2nd argument or `raise` which is 3rd argument.
-  respond delete the message from the SQS, so call it when your process has done successfully.
-  raise doesn't delete the message but change the limit of time that the message can be seen
-  from other receivers. raise takes zero or one argument, which control the limit of time.
-  default limit is zero, which means that retry will be executed as soon as possible."
   [message respond raise]
-  (let [success? (do-my-computation-use-cpu message)]
-    (if success?
-      (do (respond)
-          (println "success!"))
-      ;; You can pass to the raise a integer determines retry delay seconds
-      (raise))))
+  ;; message is what the client received. With aws-sqs-client, it is an instance of
+  ;; software.amazon.awssdk.services.sqs.model.Message, so its body is (.body message).
+  ;; With cognitect-sqs-client, it is a map like {:body "..." :message-id "..."},
+  ;; so its body is (:body message).
+  (if (process (.body message))
+    (respond)    ; deletes the message
+    (raise 10))) ; makes the message received again 10 seconds later
 
-(def queue-url "https://...")
+(def consumer
+  (gluttony/start-consumer "https://sqs.../my-queue.fifo" consume (g.client/make-client)))
 
-(defonce consumer (atom nil))
-
-;; Start consumer connects to assigned queue
-(reset! consumer (gluttony/start-consumer queue-url consume (g.client/make-client)))
-
-;; Stop receiver and worker
-(when @consumer
-  (gluttony/stop-consumer @consumer)
-  (reset! consumer nil))
+;; when your application stops
+(gluttony/stop-receivers consumer)
+(Thread/sleep 20000) ; waits for the long polling in progress. See "Stopping a consumer"
+(gluttony/stop-consumer consumer)
 ```
 
-`start-consumer` can take some optional arguments which control consumer work
-such as the number of worker processes, long polling duration and so on.
-See [API docs](https://cljdoc.org/d/toyokumo/gluttony/CURRENT) for detail.
+`make-client` takes an instance of `SqsAsyncClient` if you want to configure the client by yourself.
+Gluttony doesn't close the client you give.
 
-### Blocking operations in the consume function
-The consume function may perform blocking operations, such as calling a database or an HTTP API synchronously.
-Gluttony calls it in an ordinary thread (`clojure.core.async/thread`), not in a `go` block.
+### The consume function
+The consume function takes a message and two functions, `respond` and `raise`.
 
-A worker doesn't take the next message until the consume function returns,
-so `:num-workers` is the limit of the number of consume functions running at the same time.
-Its default is the number of processors - 1, which may be too small when the consume function mostly waits for I/O.
-Set a bigger `:num-workers` in that case.
+* Call `respond` when the message is processed successfully. It deletes the message from the queue.
+* Call `raise` when it fails. It makes the message visible again so that it is received again.
+  It takes the delay in seconds until then (0 to 43200), which is 0 by default.
+* Call one of them once for every message.
+  If neither is called, the message is received again after its visibility timeout,
+  and it keeps occupying a place of `:consume-limit` when the option is set.
+* If the consume function throws an exception, gluttony logs it and calls `raise`.
+* The consume function may block, for example to call a database or an HTTP API synchronously.
+  Gluttony calls it in a thread of `clojure.core.async/thread`, not in a `go` block.
+* A message may be delivered more than once, as usual with SQS.
+  For example, it is received again if deleting it fails. Make the consume function idempotent.
+
+### Options
+`start-consumer` takes a map of options as the fourth argument.
 
 ```clojure
-(gluttony/start-consumer queue-url consume (g.client/make-client) {:num-workers 32})
+(gluttony/start-consumer queue-url consume client {:num-workers 32})
 ```
 
-The consume function may also return before the process is done and call `respond` or `raise` later,
-for instance in a `go` block. Note the following points in that case.
+| Option | Default | Description |
+|---|---|---|
+| `:num-workers` | the number of processors - 1, at least 1 | The number of workers, each of which calls the consume function for a message at a time. |
+| `:num-receivers` | `:num-workers` / 10 rounded down, at least 1 | The number of receivers which poll the queue. |
+| `:message-channel-size` | 20 * `:num-receivers` | The number of messages kept in the local buffer until workers take them. |
+| `:receive-limit` | 10 | The number of messages to receive at a time. 1 to 10. |
+| `:consume-limit` | 0 (no limit) | The number of messages processed at the same time. 0 to 1024. See "Concurrency". |
+| `:long-polling-duration` | 20 | How long a receiver waits for messages in seconds. 0 to 20. |
+| `:exceptional-poll-delay-ms` | 10000 | How long a receiver waits before polling again after an error, in milliseconds. |
+| `:heartbeat` | nil (disabled) | The interval in seconds of extending the visibility timeout of a message being processed. 1 to 43199. See "Heartbeat". |
+| `:heartbeat-timeout` | nil | How long the heartbeat of a message continues in seconds, counted from when the message is received. 2 to 43200. Required with `:heartbeat` and must be longer than it. |
+| `:visibility-timeout-in-heartbeat` | `:heartbeat` + 1 | The visibility timeout in seconds which a heartbeat sets. Must be longer than `:heartbeat`. |
 
-* `:num-workers` doesn't limit the number of messages processed at the same time. Set `:consume-limit` to limit it.
-* Gluttony can't catch an exception thrown after the consume function returns.
-  Catch it and call `raise` by yourself, otherwise neither `respond` nor `raise` is called.
+### Concurrency
+A worker doesn't take the next message until the consume function returns,
+so `:num-workers` is the limit of the number of consume functions running at the same time.
+
+* The default suits a consume function which uses CPU.
+  Set a bigger `:num-workers` when the consume function mostly waits for I/O.
+* If the consume function returns before the process is done and calls `respond` or `raise` later,
+  for instance in a `go` block, `:num-workers` doesn't limit the concurrency. Set `:consume-limit` to limit it.
+  Gluttony can't catch an exception thrown after the consume function returns either,
+  so catch it and call `raise` by yourself.
 
 ### Heartbeat
-If you don't know how long it takes to process a message, pass `:heartbeat` and `:heartbeat-timeout` options.
+If you don't know how long it takes to process a message, set `:heartbeat` and `:heartbeat-timeout`.
+Gluttony extends the visibility timeout of a message every `:heartbeat` seconds
+until `respond` or `raise` is called for it, or `:heartbeat-timeout` seconds pass.
 
-Then Gluttony extends the message visibility per `:heartbeat` seconds to `:heartbeat + 1` seconds.
-(Extended seconds is configurable by `:visibility-timeout-in-heartbeat` option)
+```clojure
+(gluttony/start-consumer queue-url consume client {:heartbeat 30 :heartbeat-timeout 600})
+```
 
-See [AWS documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/working-with-messages.html) 
-for more detail. 
+A request of a heartbeat which is still in flight when `raise` is called may reach SQS after the request of `raise`
+and override the visibility timeout set by it, which changes when the message is delivered next. See [#28](https://github.com/toyokumo/gluttony/issues/28).
+
+See [AWS documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/working-with-messages.html)
+for more detail.
+
+### Stopping a consumer
+Call `stop-consumer` when you no longer need the consumer.
+
+* It stops receivers and workers, and stops the client unless you gave your own one to `make-client`.
+* Messages which are received but not passed to the consume function yet are returned to the queue
+  by setting their visibility timeout to 0.
+* It blocks until those requests are completed, 10 seconds at most. Don't call it inside a `go` block.
+* It doesn't wait for the consume functions in progress.
+
+`stop-consumer` doesn't cancel the long polling in progress. Messages which a long polling receives after
+the client is stopped can't be returned to the queue, and they are not received again until their visibility timeout.
+To prevent that, call `stop-receivers` first and wait for `:long-polling-duration` seconds before `stop-consumer`,
+as the example at the top does. `start-receivers` makes the receivers poll again.
+
+### Logging
+Gluttony logs with [tools.logging](https://github.com/clojure/tools.logging).
+
+* WARN: errors of receiving messages, deleting a message and changing the visibility timeout.
+* ERROR: an exception thrown by the consume function.
+
+See [API docs](https://cljdoc.org/d/toyokumo/gluttony/CURRENT) and [CHANGELOG](CHANGELOG.md) for more detail.
 
 ## What for?
 There already has been [Squeedo](https://github.com/TheClimateCorporation/squeedo) for the same purpose
