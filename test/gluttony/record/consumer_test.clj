@@ -2,6 +2,7 @@
   (:require
    [clojure.core.async :as a]
    [clojure.test :refer [deftest is testing use-fixtures]]
+   [clojure.tools.logging.test :refer [logged? the-log with-log]]
    [gluttony.protocols :as p]
    [gluttony.record.consumer :as consumer :refer [new-consumer]]
    [gluttony.test-helper :refer [client test-client-fixture]])
@@ -381,3 +382,175 @@
                               (count (a/<!! (a/into [] consume-chan)))))]
       (is (= #{(dec num-signs)}
              (set (repeatedly 500 remaining-signs)))))))
+
+(defn- failing-client
+  "A client whose requests return the given results.
+   It returns `messages` at the first receive-message and `receive` after that."
+  [{:keys [messages receive delete visibility]}]
+  (let [first? (atom true)]
+    (reify p/ISqsClient
+      (receive-message [_ _]
+        (a/go
+          (if (and messages (compare-and-set! first? true false))
+            {:messages messages :error nil}
+            (do (a/<! (a/timeout 100))
+                (or receive {:messages [] :error nil})))))
+      (delete-message [_ _]
+        (a/go (or delete {:error nil})))
+      (change-message-visibility [_ _]
+        (a/go (or visibility {:error nil})))
+      (get-message-id [_ message] message)
+      (get-recipient-handle [_ message] message)
+      (stop [_]))))
+
+(def ^:private logger-ns 'gluttony.record.consumer)
+
+(defn- wait-until
+  "Waits until (pred) returns logical true, for a second at most. Returns whether it did."
+  [pred]
+  (loop [n 100]
+    (cond
+      (pred) true
+      (zero? n) false
+      :else (do (Thread/sleep 10)
+                (recur (dec n))))))
+
+(defn- warnings-and-errors
+  "with-log collects logs of all levels, so picks the ones to be checked."
+  []
+  (filter #(contains? #{:warn :error} (:level %)) (the-log)))
+
+(deftest error-log-test
+  (testing "An error of receive-message is logged"
+    (with-log
+      ;; an anomaly map like the one which aws-api returns
+      (let [consumer (start-fake-consumer (failing-client {:receive {:messages nil
+                                                                     :error {:category :cognitect.anomalies/fault}}})
+                                          (fn [_ respond _] (respond)))]
+        (a/<!! (a/timeout 300))
+        (p/-stop consumer)
+        (is (logged? logger-ns :warn #"receiver 0 could not receive messages.*:cognitect.anomalies/fault"))
+        (is (= 1 (count (warnings-and-errors)))
+            "The receiver waits for exceptional-poll-delay-ms, so the error is logged only once"))))
+
+  (testing "An error of receive-message caused by stopping the consumer is not logged"
+    (with-log
+      (let [started (promise)
+            gate (a/chan)
+            client (reify p/ISqsClient
+                     (receive-message [_ _]
+                       (deliver started true)
+                       (a/go
+                         ;; returns an error when the gate is closed
+                         (a/<! gate)
+                         {:messages nil :error (ex-info "closed" {})}))
+                     (delete-message [_ _] (a/go {:error nil}))
+                     (change-message-visibility [_ _] (a/go {:error nil}))
+                     (get-message-id [_ message] message)
+                     (get-recipient-handle [_ message] message)
+                     (stop [_]))
+            consumer (start-fake-consumer client (fn [_ respond _] (respond)))]
+        (is (true? (deref started 1000 :timeout)))
+        ;; stops the consumer while receive-message is running
+        (p/-stop consumer)
+        (a/close! gate)
+        (is (wait-until #(logged? logger-ns :debug #"receiver 0 receives"))
+            "The receiver has processed the error")
+        (is (= [] (warnings-and-errors))))))
+
+  (testing "An error of delete-message by respond is logged"
+    (with-log
+      (let [res (promise)
+            error (ex-info "failed to delete" {})
+            consumer (start-fake-consumer (failing-client {:messages ["m0"]
+                                                           :delete {:error error}})
+                                          (fn [_ respond _]
+                                            (deliver res (a/<!! (respond)))))]
+        (is (= {:error error} (deref res 1000 :timeout))
+            "respond still returns the result to the caller")
+        (p/-stop consumer)
+        (is (logged? logger-ns :warn [Exception "failed to delete"] #"message-id:m0 could not be deleted")))))
+
+  (testing "An error of change-message-visibility by raise is logged"
+    (with-log
+      (let [res (promise)
+            error (ex-info "failed to change" {})
+            consumer (start-fake-consumer (failing-client {:messages ["m0"]
+                                                           :visibility {:error error}})
+                                          (fn [_ _ raise]
+                                            (deliver res (a/<!! (raise 30)))))]
+        (is (= {:error error} (deref res 1000 :timeout))
+            "raise still returns the result to the caller")
+        (p/-stop consumer)
+        (is (logged? logger-ns :warn [Exception "failed to change"]
+                     #"message-id:m0 could not change its visibility timeout to 30")))))
+
+  (testing "An exception thrown by the consume function is logged, and the message is raised"
+    (with-log
+      (let [calls (atom init-calls)
+            consumer (start-fake-consumer (fake-client calls ["m0"])
+                                          (fn [_ _ _]
+                                            (throw (ex-info "something wrong" {}))))]
+        (a/<!! (a/timeout 300))
+        (p/-stop consumer)
+        (is (= [["m0" 0]] (:visibility @calls)))
+        (is (logged? logger-ns :error [Exception "something wrong"]
+                     #"consume function threw an exception for message-id:m0")))))
+
+  (testing "An error of heartbeat for a message which is handled in the meantime is not logged"
+    (with-log
+      (let [stop-chan (a/promise-chan)
+            p (promise)
+            started (promise)
+            gate (a/chan)
+            done (promise)
+            client (reify p/ISqsClient
+                     (receive-message [_ _] (a/go {:messages [] :error nil}))
+                     (delete-message [_ _] (a/go {:error nil}))
+                     (change-message-visibility [_ _]
+                       (deliver started true)
+                       (let [res (a/chan 1)]
+                         (a/go
+                           ;; returns an error when the gate is closed
+                           (a/<! gate)
+                           (a/>! res {:error (ex-info "already deleted" {})})
+                           (a/close! res)
+                           (deliver done true))
+                         res))
+                     (get-message-id [_ message] message)
+                     (get-recipient-handle [_ message] message)
+                     (stop [_]))]
+        (#'consumer/heartbeat* {:client client
+                                :queue-url "https://ap..."
+                                :heartbeat 1
+                                :heartbeat-timeout 60
+                                :visibility-timeout-in-heartbeat 2
+                                :stop-chan stop-chan}
+                               p
+                               "m0")
+        (is (true? (deref started 2000 :timeout)))
+        ;; The message is responded while the request of heartbeat is running.
+        (deliver p :respond)
+        (a/close! gate)
+        (is (true? (deref done 1000 :timeout)))
+        ;; gives the heartbeat time to take the result
+        (a/<!! (a/timeout 200))
+        (a/put! stop-chan true)
+        (is (= [] (warnings-and-errors))))))
+
+  (testing "An error of change-message-visibility by heartbeat is logged"
+    (with-log
+      (let [stop-chan (a/promise-chan)
+            p (promise)]
+        (#'consumer/heartbeat* {:client (failing-client {:visibility {:error (ex-info "failed to extend" {})}})
+                                :queue-url "https://ap..."
+                                :heartbeat 1
+                                :heartbeat-timeout 60
+                                :visibility-timeout-in-heartbeat 2
+                                :stop-chan stop-chan}
+                               p
+                               "m0")
+        (a/<!! (a/timeout 1300))
+        (a/put! stop-chan true)
+        (is (logged? logger-ns :warn [Exception "failed to extend"]
+                     #"message-id:m0 could not extend the visibility timeout by heartbeat"))))))
