@@ -7,6 +7,10 @@
 * Fixed `respond` and `raise` taking extra signs of `:consume-limit` when they are called at the same time for a message.
 
 ### Changed
+* Errors which used to be ignored silently are logged now.
+  * WARN: errors of receiving messages, of deleting a message by `respond`, and of changing the visibility timeout
+    by `raise` and heartbeat.
+  * ERROR: an exception thrown by the `consume` function. The message is raised as before.
 * `stop-consumer` sets the visibility timeout of messages left in the local buffer to 0,
   so that they can be received again immediately. It blocks until those requests are completed (10 seconds at most),
   so it must not be called inside a `go` block any more.

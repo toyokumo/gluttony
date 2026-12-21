@@ -8,6 +8,14 @@
    (gluttony.protocols
     ISqsClient)))
 
+(defn- warn-error
+  "Logs an error returned from the client as a warning.
+   The error is a Throwable or data like an anomaly map. It depends on the client."
+  [error message]
+  (if (instance? Throwable error)
+    (log/warn error message)
+    (log/warn (str message " error:" (pr-str error)))))
+
 (defn- stopped?
   "Returns true if the consumer is stopped.
    stop-chan is a promise-chan, which keeps returning the value once -stop puts it."
@@ -26,9 +34,16 @@
                      (not (realized? p))
                      (< (long (/ (- (System/currentTimeMillis) start) 1000)) heartbeat-timeout))
             (log/debugf "message-id:%s heartbeat" (p/get-message-id client message))
-            (p/change-message-visibility client {:queue-url queue-url
-                                                 :receipt-handle (p/get-recipient-handle client message)
-                                                 :visibility-timeout visibility-timeout-in-heartbeat})
+            (let [res (p/change-message-visibility client {:queue-url queue-url
+                                                           :receipt-handle (p/get-recipient-handle client message)
+                                                           :visibility-timeout visibility-timeout-in-heartbeat})]
+              ;; Does not wait for the result in the loop so as to keep the interval of heartbeats.
+              (a/go
+                (let [{:keys [error]} (a/<! res)]
+                  ;; An error is expected if the message is deleted or released in the meantime.
+                  (when (and error (not (realized? p)))
+                    (warn-error error (format "message-id:%s could not extend the visibility timeout by heartbeat."
+                                              (p/get-message-id client message)))))))
             (recur)))))))
 
 (def ^:private release-timeout-msecs
@@ -62,8 +77,8 @@
                                                                      :receipt-handle (p/get-recipient-handle client message)
                                                                      :visibility-timeout 0}))]
       (if error
-        (log/warnf "message-id:%s could not be released. It stays invisible until its visibility timeout. error:%s"
-                   message-id error)
+        (warn-error error (format "message-id:%s could not be released. It stays invisible until its visibility timeout."
+                                  message-id))
         (log/debugf "message-id:%s is released" message-id)))))
 
 (defn- start-receivers
@@ -122,8 +137,13 @@
                               (recur more))))))))
 
                 error
-                ;; Wakes up immediately when the consumer is stopped.
-                (a/alts! [stop-chan (a/timeout exceptional-poll-delay-ms)] :priority true)))
+                (do
+                  ;; An error is expected if the client is stopped during the long polling.
+                  (when-not (stopped? stop-chan)
+                    (warn-error error (format "receiver %s could not receive messages. It retries in %s msecs."
+                                              i exceptional-poll-delay-ms)))
+                  ;; Wakes up immediately when the consumer is stopped.
+                  (a/alts! [stop-chan (a/timeout exceptional-poll-delay-ms)] :priority true))))
             ;; Receivers are disabled by -disable-receivers.
             ;; Check once a second whether they are enabled again or the consumer is stopped.
             (a/alts! [stop-chan (a/timeout 1000)] :priority true))
@@ -140,8 +160,12 @@
         ;; takes a sign and make a space in which next consume can work
         (a/<! consume-chan)
         (log/debugf "takes a sign of message-id:%s" (p/get-message-id client message)))
-      (a/<! (p/delete-message client {:queue-url queue-url
-                                      :receipt-handle (p/get-recipient-handle client message)})))))
+      (let [{:keys [error] :as res} (a/<! (p/delete-message client {:queue-url queue-url
+                                                                    :receipt-handle (p/get-recipient-handle client message)}))]
+        (when error
+          (warn-error error (format "message-id:%s could not be deleted. It will be received again after its visibility timeout."
+                                    (p/get-message-id client message))))
+        res))))
 
 (defn- raise*
   [{:keys [client queue-url consume-chan]} p message & [retry-delay]]
@@ -154,10 +178,14 @@
         ;; takes a sign and make a space in which next consume can work
         (a/<! consume-chan)
         (log/debugf "takes a sign of message-id:%s" (p/get-message-id client message)))
-      (let [retry-delay (or retry-delay 0)]
-        (a/<! (p/change-message-visibility client {:queue-url queue-url
-                                                   :receipt-handle (p/get-recipient-handle client message)
-                                                   :visibility-timeout retry-delay}))))))
+      (let [retry-delay (or retry-delay 0)
+            {:keys [error] :as res} (a/<! (p/change-message-visibility client {:queue-url queue-url
+                                                                               :receipt-handle (p/get-recipient-handle client message)
+                                                                               :visibility-timeout retry-delay}))]
+        (when error
+          (warn-error error (format "message-id:%s could not change its visibility timeout to %s. It will be received again after its current visibility timeout."
+                                    (p/get-message-id client message) retry-delay)))
+        res))))
 
 (defn- start-workers
   [{:as consumer :keys [consume
@@ -184,7 +212,9 @@
               (log/debugf "worker %s takes %s" i message)
               (try
                 (consume message respond raise)
-                (catch Throwable _
+                (catch Throwable e
+                  (log/errorf e "The consume function threw an exception for message-id:%s. The message is raised."
+                              (p/get-message-id (:client consumer) message))
                   (raise)))))
           (recur))))))
 
