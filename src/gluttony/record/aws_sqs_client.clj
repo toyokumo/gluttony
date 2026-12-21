@@ -3,6 +3,8 @@
    [clojure.core.async :as a]
    [gluttony.protocols :as p])
   (:import
+   (java.util.concurrent
+    CompletionException)
    (java.util.function
     BiConsumer)
    (software.amazon.awssdk.services.sqs
@@ -14,6 +16,14 @@
     MessageSystemAttributeName
     ReceiveMessageRequest
     ReceiveMessageResponse)))
+
+(defn- unwrap
+  "CompletableFuture wraps an exception thrown in it in a CompletionException.
+   Returns the original exception, which tells what happened."
+  [^Throwable error]
+  (if (instance? CompletionException error)
+    (or (.getCause error) error)
+    error))
 
 (defrecord AwsSqsClient [^SqsAsyncClient client
                          given-client?]
@@ -32,10 +42,11 @@
       (-> (.receiveMessage client request)
           (.whenComplete (reify BiConsumer
                            (accept [_ message-resp error]
-                             (a/>!! chan (if message-resp
-                                           {:messages (vec (.messages ^ReceiveMessageResponse message-resp))
-                                            :error nil}
-                                           {:message nil :error error}))
+                             ;; put! never blocks the thread of the SDK which calls this
+                             (a/put! chan (if message-resp
+                                            {:messages (vec (.messages ^ReceiveMessageResponse message-resp))
+                                             :error nil}
+                                            {:messages nil :error (unwrap error)}))
                              (a/close! chan)))))
       chan))
   (delete-message [_ {:keys [queue-url receipt-handle]}]
@@ -47,7 +58,7 @@
       (-> (.deleteMessage client request)
           (.whenComplete (reify BiConsumer
                            (accept [_ _ error]
-                             (a/>!! chan {:error error})
+                             (a/put! chan {:error (some-> error unwrap)})
                              (a/close! chan)))))
       chan))
   (change-message-visibility [_ {:keys [queue-url receipt-handle visibility-timeout]}]
@@ -60,7 +71,7 @@
       (-> (.changeMessageVisibility client request)
           (.whenComplete (reify BiConsumer
                            (accept [_ _ error]
-                             (a/>!! chan {:error error})
+                             (a/put! chan {:error (some-> error unwrap)})
                              (a/close! chan)))))
       chan))
   (get-message-id [_ message]
