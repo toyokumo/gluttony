@@ -30,6 +30,8 @@ if you don't provide it.
 After calling `stop-consumer`, the consumer doesn't make a new `consume` function call.
 Messages which are already received but not consumed yet are returned to the queue
 by setting their visibility timeout to 0.
+`stop-consumer` blocks until those requests are completed (10 seconds at most),
+so don't call it inside a `go` block.
 
 However, it doesn't immediately stop long polling access to AWS SQS.
 If the client is already stopped when long polling returns, the acquired messages can't be returned

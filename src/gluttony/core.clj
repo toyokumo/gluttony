@@ -119,7 +119,8 @@
 
    Messages which are already received but not passed to the consume function yet are not consumed.
    Their visibility timeout is set to 0 so that they can be received again immediately.
-   This function blocks until those requests are completed, 10 seconds at most."
+   This function blocks until those requests are completed, 10 seconds at most.
+   Because of that, it MUST NOT be called inside a go block."
   [^Consumer consumer]
   (p/-stop consumer))
 

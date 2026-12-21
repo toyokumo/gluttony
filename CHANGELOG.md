@@ -7,7 +7,8 @@
 
 ### Changed
 * `stop-consumer` sets the visibility timeout of messages left in the local buffer to 0,
-  so that they can be received again immediately. It blocks until those requests are completed (10 seconds at most).
+  so that they can be received again immediately. It blocks until those requests are completed (10 seconds at most),
+  so it must not be called inside a `go` block any more.
 
 ## 0.6.142
 ### Fixed
