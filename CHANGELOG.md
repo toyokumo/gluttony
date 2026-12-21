@@ -40,6 +40,7 @@ Rewrite start-consumer like below.
 (gluttony/start-consumer queue-url consume (g.client/make-client client) {:num-workers 1})
 ```
 And add api packages `com.cognitect.aws/api`, `com.cognitect.aws/endpoints` and `com.cognitect.aws/sqs` to dependencies.
+`gluttony.record.cognitect-sqs-client` also requires `camel-snake-kebab/camel-snake-kebab`, which is no longer a dependency of gluttony.
 
 ### Added
 * AWS API clients other than [aws-api](https://github.com/cognitect-labs/aws-api) (`com.cognitect.aws/api`) are now available.

@@ -13,8 +13,13 @@ To install, add the following to your project `:dependencies`:
 
 [![Clojars Project](https://clojars.org/toyokumo/gluttony/latest-version.svg)](https://clojars.org/toyokumo/gluttony)
 
-and add [AWS SDK for Java 2.0](https://github.com/aws/aws-sdk-java-v2) to your dependencies.
-(If you want to use [aws-api](https://github.com/cognitect-labs/aws-api) instead of AWS SDK, add the dependency on it.)
+Gluttony doesn't depend on a specific AWS client library,
+so add the dependencies of the SQS client you use as well.
+
+| SQS client | Namespace | Dependencies to add |
+|---|---|---|
+| [AWS SDK for Java 2.0](https://github.com/aws/aws-sdk-java-v2) | `gluttony.record.aws-sqs-client` | `software.amazon.awssdk/sqs` |
+| [aws-api](https://github.com/cognitect-labs/aws-api) | `gluttony.record.cognitect-sqs-client` | `com.cognitect.aws/api`, `com.cognitect.aws/endpoints`, `com.cognitect.aws/sqs` and `camel-snake-kebab/camel-snake-kebab` |
 
 ## Usage
 ### Basis
