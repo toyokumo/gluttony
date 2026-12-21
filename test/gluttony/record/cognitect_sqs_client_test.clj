@@ -60,6 +60,31 @@
                       (map :request)
                       (set)))))))
 
+    (testing "A release which never returns does not block the releases of the other late messages"
+      (let [ops (atom [])]
+        (with-redefs [cognitect-client/receive-timeout-margin-msecs 100
+                      aws/invoke-async (fn [_ {:keys [op request] :as op-map}]
+                                         (swap! ops conj op-map)
+                                         (cond
+                                           (= :ReceiveMessage op)
+                                           (a/go
+                                             (a/<! (a/timeout 400))
+                                             (received "h0" "h1" "h2"))
+
+                                           ;; The release of h0 never returns.
+                                           (= "h0" (:ReceiptHandle request))
+                                           (a/chan)
+
+                                           :else
+                                           (a/go {})))]
+          (take-or-timeout (p/receive-message client request) 2000)
+          (a/<!! (a/timeout 600))
+          (is (= #{"h0" "h1" "h2"}
+                 (->> @ops
+                      (filter #(= :ChangeMessageVisibility (:op %)))
+                      (map (comp :ReceiptHandle :request))
+                      (set)))))))
+
     (testing "An error is returned if the channel of aws-api is closed without a result"
       (with-redefs [aws/invoke-async (fn [_ _]
                                        (doto (a/chan) (a/close!)))]

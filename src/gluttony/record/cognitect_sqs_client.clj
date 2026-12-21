@@ -27,12 +27,15 @@
   [sqs-client queue-url res-chan]
   (a/go
     (doseq [{:keys [message-id receipt-handle]} (:messages (a/<! res-chan))]
-      (let [{:keys [error]} (a/<! (p/change-message-visibility sqs-client {:queue-url queue-url
-                                                                           :receipt-handle receipt-handle
-                                                                           :visibility-timeout 0}))]
-        (when error
-          (log/warnf "message-id:%s was received after the timeout and could not be released. It stays invisible until its visibility timeout. error:%s"
-                     message-id (pr-str error)))))))
+      ;; Each message is released independently,
+      ;; so that a request which never returns does not block the others.
+      (a/go
+        (let [{:keys [error]} (a/<! (p/change-message-visibility sqs-client {:queue-url queue-url
+                                                                             :receipt-handle receipt-handle
+                                                                             :visibility-timeout 0}))]
+          (when error
+            (log/warnf "message-id:%s was received after the timeout and could not be released. It stays invisible until its visibility timeout. error:%s"
+                       message-id (pr-str error))))))))
 
 (defrecord CognitectSQSClient
   ;; AWS SQS client implementation using cognitect.aws.client.api
