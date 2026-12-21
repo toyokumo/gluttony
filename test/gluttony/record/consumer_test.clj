@@ -405,6 +405,16 @@
 
 (def ^:private logger-ns 'gluttony.record.consumer)
 
+(defn- wait-until
+  "Waits until (pred) returns logical true, for a second at most. Returns whether it did."
+  [pred]
+  (loop [n 100]
+    (cond
+      (pred) true
+      (zero? n) false
+      :else (do (Thread/sleep 10)
+                (recur (dec n))))))
+
 (defn- warnings-and-errors
   "with-log collects logs of all levels, so picks the ones to be checked."
   []
@@ -425,12 +435,27 @@
 
   (testing "An error of receive-message caused by stopping the consumer is not logged"
     (with-log
-      (let [consumer (start-fake-consumer (failing-client {:receive {:messages nil
-                                                                     :error (ex-info "closed" {})}})
-                                          (fn [_ respond _] (respond)))]
-        ;; stops the consumer while the first receive-message is running
+      (let [started (promise)
+            gate (a/chan)
+            client (reify p/ISqsClient
+                     (receive-message [_ _]
+                       (deliver started true)
+                       (a/go
+                         ;; returns an error when the gate is closed
+                         (a/<! gate)
+                         {:messages nil :error (ex-info "closed" {})}))
+                     (delete-message [_ _] (a/go {:error nil}))
+                     (change-message-visibility [_ _] (a/go {:error nil}))
+                     (get-message-id [_ message] message)
+                     (get-recipient-handle [_ message] message)
+                     (stop [_]))
+            consumer (start-fake-consumer client (fn [_ respond _] (respond)))]
+        (is (true? (deref started 1000 :timeout)))
+        ;; stops the consumer while receive-message is running
         (p/-stop consumer)
-        (a/<!! (a/timeout 300))
+        (a/close! gate)
+        (is (wait-until #(logged? logger-ns :debug #"receiver 0 receives"))
+            "The receiver has processed the error")
         (is (= [] (warnings-and-errors))))))
 
   (testing "An error of delete-message by respond is logged"
@@ -471,6 +496,47 @@
         (is (= [["m0" 0]] (:visibility @calls)))
         (is (logged? logger-ns :error [Exception "something wrong"]
                      #"consume function threw an exception for message-id:m0")))))
+
+  (testing "An error of heartbeat for a message which is handled in the meantime is not logged"
+    (with-log
+      (let [stop-chan (a/promise-chan)
+            p (promise)
+            started (promise)
+            gate (a/chan)
+            done (promise)
+            client (reify p/ISqsClient
+                     (receive-message [_ _] (a/go {:messages [] :error nil}))
+                     (delete-message [_ _] (a/go {:error nil}))
+                     (change-message-visibility [_ _]
+                       (deliver started true)
+                       (let [res (a/chan 1)]
+                         (a/go
+                           ;; returns an error when the gate is closed
+                           (a/<! gate)
+                           (a/>! res {:error (ex-info "already deleted" {})})
+                           (a/close! res)
+                           (deliver done true))
+                         res))
+                     (get-message-id [_ message] message)
+                     (get-recipient-handle [_ message] message)
+                     (stop [_]))]
+        (#'consumer/heartbeat* {:client client
+                                :queue-url "https://ap..."
+                                :heartbeat 1
+                                :heartbeat-timeout 60
+                                :visibility-timeout-in-heartbeat 2
+                                :stop-chan stop-chan}
+                               p
+                               "m0")
+        (is (true? (deref started 2000 :timeout)))
+        ;; The message is responded while the request of heartbeat is running.
+        (deliver p :respond)
+        (a/close! gate)
+        (is (true? (deref done 1000 :timeout)))
+        ;; gives the heartbeat time to take the result
+        (a/<!! (a/timeout 200))
+        (a/put! stop-chan true)
+        (is (= [] (warnings-and-errors))))))
 
   (testing "An error of change-message-visibility by heartbeat is logged"
     (with-log
