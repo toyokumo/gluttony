@@ -1,6 +1,6 @@
 .PHONY: test
 test:
-	clojure -M:dev:test
+	clojure -M:optional:dev:test
 
 .PHONY: lint
 lint:
