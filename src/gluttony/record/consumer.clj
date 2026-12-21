@@ -214,12 +214,16 @@
                   respond (partial respond* consumer promise message)
                   raise (partial raise* consumer promise message)]
               (log/debugf "worker %s takes %s" i message)
-              (try
-                (consume message respond raise)
-                (catch Throwable e
-                  (log/errorf e "The consume function threw an exception for message-id:%s. The message is raised."
-                              (p/get-message-id (:client consumer) message))
-                  (raise)))))
+              ;; The consume function may block, so it runs in another thread, not in the go block.
+              ;; The worker waits for it to return, so that num-workers limits the number of
+              ;; consume functions running at the same time.
+              (a/<! (a/thread
+                      (try
+                        (consume message respond raise)
+                        (catch Throwable e
+                          (log/errorf e "The consume function threw an exception for message-id:%s. The message is raised."
+                                      (p/get-message-id (:client consumer) message))
+                          (raise)))))))
           (recur))))))
 
 (defrecord Consumer

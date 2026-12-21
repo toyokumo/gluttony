@@ -20,6 +20,9 @@
 * `stop-consumer` sets the visibility timeout of messages left in the local buffer to 0,
   so that they can be received again immediately. It blocks until those requests are completed (10 seconds at most),
   so it must not be called inside a `go` block any more.
+* The `consume` function is called in a thread of `clojure.core.async/thread`, not in a `go` block,
+  so it may perform blocking operations whatever executors core.async is configured with.
+  A worker still waits for it to return, so `:num-workers` limits the concurrency as before.
 * `gluttony.record.aws-sqs-client`: `:error` is the exception thrown by AWS SDK (e.g. `SqsException`, `SdkClientException`),
   not the `java.util.concurrent.CompletionException` wrapping it.
 

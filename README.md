@@ -82,6 +82,26 @@ To prevent that, call `stop-receivers` before calling `stop-consumer` and wait f
 such as the number of worker processes, long polling duration and so on.
 See [API docs](https://cljdoc.org/d/toyokumo/gluttony/CURRENT) for detail.
 
+### Blocking operations in the consume function
+The consume function may perform blocking operations, such as calling a database or an HTTP API synchronously.
+Gluttony calls it in an ordinary thread (`clojure.core.async/thread`), not in a `go` block.
+
+A worker doesn't take the next message until the consume function returns,
+so `:num-workers` is the limit of the number of consume functions running at the same time.
+Its default is the number of processors - 1, which may be too small when the consume function mostly waits for I/O.
+Set a bigger `:num-workers` in that case.
+
+```clojure
+(gluttony/start-consumer queue-url consume (g.client/make-client) {:num-workers 32})
+```
+
+The consume function may also return before the process is done and call `respond` or `raise` later,
+for instance in a `go` block. Note the following points in that case.
+
+* `:num-workers` doesn't limit the number of messages processed at the same time. Set `:consume-limit` to limit it.
+* Gluttony can't catch an exception thrown after the consume function returns.
+  Catch it and call `raise` by yourself, otherwise neither `respond` nor `raise` is called.
+
 ### Heartbeat
 If you don't know how long it takes to process a message, pass `:heartbeat` and `:heartbeat-timeout` options.
 
