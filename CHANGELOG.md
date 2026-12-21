@@ -1,6 +1,8 @@
 # Change Log
 
 ## [Unreleased]
+
+## 0.7.174
 ### Fixed
 * Fixed receivers not stopping when `stop-consumer` is called after `stop-receivers`.
 * Fixed messages left in the local buffer being consumed after `stop-consumer` is called.
