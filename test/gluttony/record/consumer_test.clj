@@ -1,6 +1,7 @@
 (ns gluttony.record.consumer-test
   (:require
    [clojure.core.async :as a]
+   [clojure.core.async.impl.dispatch :as dispatch]
    [clojure.test :refer [deftest is testing use-fixtures]]
    [clojure.tools.logging.test :refer [logged? the-log with-log]]
    [gluttony.protocols :as p]
@@ -8,7 +9,9 @@
    [gluttony.test-helper :refer [client test-client-fixture]])
   (:import
    (java.util.concurrent
-    CountDownLatch)))
+    CountDownLatch
+    ExecutorService
+    Executors)))
 
 (use-fixtures :once test-client-fixture)
 
@@ -437,6 +440,35 @@
       (is (= ["m0"] (:deleted @calls)))
       (is (= [] @raised))
       (p/-stop consumer)))
+
+  (testing "The consume function does not occupy a thread for go blocks while it blocks"
+    ;; With the default executors of core.async, go blocks run on a thread pool which grows on demand,
+    ;; so that a blocking consume function does not stall other go blocks even if it runs in a go block.
+    ;; Here go blocks run on a single thread, as users can configure with clojure.core.async.executor-factory.
+    (let [^ExecutorService go-executor (Executors/newSingleThreadExecutor)
+          executor-for dispatch/executor-for]
+      (try
+        (with-redefs [dispatch/executor-for (fn [workload]
+                                              (if (= :core-async-dispatch workload)
+                                                go-executor
+                                                (executor-for workload)))]
+          (let [calls (atom init-calls)
+                started (promise)
+                gate (CountDownLatch. 1)
+                consumer (start-fake-consumer
+                          (fake-client calls ["m0"])
+                          (fn [_ respond _]
+                            (deliver started true)
+                            (.await gate)
+                            (respond)))]
+            (is (true? (deref started 1000 :timeout)))
+            (is (= :done (first (a/alts!! [(a/go :done) (a/timeout 1000)])))
+                "another go block runs while the consume function blocks")
+            (.countDown gate)
+            (is (true? (wait-until #(seq (:deleted @calls)))))
+            (p/-stop consumer)))
+        (finally
+          (.shutdown go-executor)))))
 
   (testing "A worker does not take the next message until the consume function returns"
     (let [calls (atom init-calls)
