@@ -25,6 +25,7 @@
   A worker still waits for it to return, so `:num-workers` limits the concurrency as before.
 * `gluttony.record.aws-sqs-client`: `:error` is the exception thrown by AWS SDK (e.g. `SqsException`, `SdkClientException`),
   not the `java.util.concurrent.CompletionException` wrapping it.
+* Bump library versions.
 
 ## 0.6.142
 ### Fixed
