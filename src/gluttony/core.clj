@@ -48,10 +48,11 @@
    Optional arguments:
     :num-workers                     - the number of workers, which is the limit of the number of consume
                                        functions running at the same time.
-                                       default: (Runtime/availableProcessors) - 1
+                                       default: (Runtime/availableProcessors) - 1, at least 1
                                        Set a bigger number when the consume function mostly waits for I/O.
     :num-receivers                   - the number of receivers polling from sqs.
-                                       default: (num-workers / 10) because each receiver is able to receive
+                                       default: (num-workers / 10) rounded down, at least 1,
+                                                because each receiver is able to receive
                                                 up to 10 messages at a time.
     :message-channel-size            - the number of messages to prefetch from sqs.
                                        default: 20 * num-receivers

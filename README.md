@@ -27,9 +27,10 @@ Gluttony doesn't depend on a specific AWS client library, so add the dependencie
 
 (defn consume
   [message respond raise]
-  ;; message is what the client received:
-  ;; software.amazon.awssdk.services.sqs.model.Message with aws-sqs-client,
-  ;; and a map like {:body "..." :message-id "..."} with cognitect-sqs-client
+  ;; message is what the client received. With aws-sqs-client, it is an instance of
+  ;; software.amazon.awssdk.services.sqs.model.Message, so its body is (.body message).
+  ;; With cognitect-sqs-client, it is a map like {:body "..." :message-id "..."},
+  ;; so its body is (:body message).
   (if (process (.body message))
     (respond)    ; deletes the message
     (raise 10))) ; makes the message received again 10 seconds later
@@ -70,8 +71,8 @@ The consume function takes a message and two functions, `respond` and `raise`.
 
 | Option | Default | Description |
 |---|---|---|
-| `:num-workers` | the number of processors - 1 | The number of workers, each of which calls the consume function for a message at a time. |
-| `:num-receivers` | `:num-workers` / 10, at least 1 | The number of receivers which poll the queue. |
+| `:num-workers` | the number of processors - 1, at least 1 | The number of workers, each of which calls the consume function for a message at a time. |
+| `:num-receivers` | `:num-workers` / 10 rounded down, at least 1 | The number of receivers which poll the queue. |
 | `:message-channel-size` | 20 * `:num-receivers` | The number of messages kept in the local buffer until workers take them. |
 | `:receive-limit` | 10 | The number of messages to receive at a time. 1 to 10. |
 | `:consume-limit` | 0 (no limit) | The number of messages processed at the same time. 0 to 1024. See "Concurrency". |
@@ -101,8 +102,8 @@ until `respond` or `raise` is called for it, or `:heartbeat-timeout` seconds pas
 (gluttony/start-consumer queue-url consume client {:heartbeat 30 :heartbeat-timeout 600})
 ```
 
-A heartbeat can override the visibility timeout set by `raise` when they are requested at the same time,
-which delays the next delivery of the message. See [#28](https://github.com/toyokumo/gluttony/issues/28).
+A request of a heartbeat which is still in flight when `raise` is called may reach SQS after the request of `raise`
+and override the visibility timeout set by it, which changes when the message is delivered next. See [#28](https://github.com/toyokumo/gluttony/issues/28).
 
 See [AWS documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/working-with-messages.html)
 for more detail.
