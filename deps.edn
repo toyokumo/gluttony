@@ -4,13 +4,17 @@
         org.clojure/tools.logging {:mvn/version "1.3.2"}}
 
  :aliases
- {:dev {:extra-paths ["test" "dev-resources"]
-        :extra-deps {com.cognitect.aws/api {:mvn/version "0.8.847"}
-                     com.cognitect.aws/endpoints {:mvn/version "871.2.61.1"}
-                     com.cognitect.aws/sqs {:mvn/version "871.2.34.1"}
-                     camel-snake-kebab/camel-snake-kebab {:mvn/version "0.4.3"}
-                     software.amazon.awssdk/sqs {:mvn/version "2.61.4"}
-                     aero/aero {:mvn/version "1.1.6"}
+ {;; Dependencies of the SQS clients in gluttony.record.*, which users add by themselves.
+  ;; They are written to pom.xml as optional dependencies (see :aliases in build.edn),
+  ;; so that they are not transitive but cljdoc can load the namespaces.
+  :optional {:extra-deps {software.amazon.awssdk/sqs {:mvn/version "2.61.4" :optional true}
+                          com.cognitect.aws/api {:mvn/version "0.8.847" :optional true}
+                          com.cognitect.aws/endpoints {:mvn/version "871.2.61.1" :optional true}
+                          com.cognitect.aws/sqs {:mvn/version "871.2.34.1" :optional true}
+                          camel-snake-kebab/camel-snake-kebab {:mvn/version "0.4.3" :optional true}}}
+
+  :dev {:extra-paths ["test" "dev-resources"]
+        :extra-deps {aero/aero {:mvn/version "1.1.6"}
                      spootnik/unilog {:mvn/version "0.7.32"}
                      lambdaisland/kaocha {:mvn/version "1.91.1392"}}}
 
