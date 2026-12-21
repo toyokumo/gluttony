@@ -5,6 +5,11 @@
 * Fixed receivers not stopping when `stop-consumer` is called after `stop-receivers`.
 * Fixed messages left in the local buffer being consumed after `stop-consumer` is called.
 * Fixed `respond` and `raise` taking extra signs of `:consume-limit` when they are called at the same time for a message.
+* Fixed a receiver stopping forever when a request to receive messages never returns with
+  `gluttony.record.cognitect-sqs-client`. The default HTTP client of aws-api has no timeout for a request,
+  so the client gives up a request which does not return in the long polling duration + 30 seconds and returns an error.
+  Messages received after that are released.
+* Fixed a receiver calling `receive-message` repeatedly without any delay when the channel is closed without a result.
 
 ### Changed
 * Errors which used to be ignored silently are logged now.

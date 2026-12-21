@@ -433,6 +433,25 @@
         (is (= 1 (count (warnings-and-errors)))
             "The receiver waits for exceptional-poll-delay-ms, so the error is logged only once"))))
 
+  (testing "A channel of receive-message closed without a result is handled as an error"
+    (with-log
+      (let [receive-count (atom 0)
+            client (reify p/ISqsClient
+                     (receive-message [_ _]
+                       (swap! receive-count inc)
+                       (doto (a/chan) (a/close!)))
+                     (delete-message [_ _] (a/go {:error nil}))
+                     (change-message-visibility [_ _] (a/go {:error nil}))
+                     (get-message-id [_ message] message)
+                     (get-recipient-handle [_ message] message)
+                     (stop [_]))
+            consumer (start-fake-consumer client (fn [_ respond _] (respond)))]
+        (a/<!! (a/timeout 300))
+        (p/-stop consumer)
+        (is (= 1 @receive-count)
+            "The receiver waits for exceptional-poll-delay-ms")
+        (is (logged? logger-ns :warn #"receiver 0 could not receive messages.*:no-result")))))
+
   (testing "An error of receive-message caused by stopping the consumer is not logged"
     (with-log
       (let [started (promise)

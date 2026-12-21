@@ -100,7 +100,11 @@
       (a/go-loop []
         (when-not (stopped? stop-chan)
           (if @receiver-enabled
-            (let [{:keys [messages error] :as res} (a/<! (p/receive-message client req))]
+            (let [{:keys [messages error] :as res} (or (a/<! (p/receive-message client req))
+                                                       ;; The channel is closed without a result.
+                                                       ;; Handle it as an error so as not to call
+                                                       ;; receive-message again without any delay.
+                                                       {:messages nil :error {:type :no-result}})]
               (log/debugf "receiver %s receives %s" i res)
               ;; There are three cases.
               ;; 1. Some messages are received: pass them to workers through the message-chan.
