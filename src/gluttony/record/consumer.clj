@@ -32,12 +32,26 @@
             (recur)))))))
 
 (def ^:private release-timeout-msecs
-  "How long -stop waits for the messages left in the buffer to be released."
+  "How long -stop waits for the unconsumed messages to be released."
   10000)
+
+;; Messages which are received but not passed to the consume function yet are kept in the
+;; `unconsumed` atom of the consumer, as a map of the promise of a message to the message.
+;; Whoever removes a message from the map owns it: a worker which consumes it, or -stop
+;; (or a receiver, if it received the message after -stop) which releases it.
+;; That makes sure that each message is either consumed or released, never both and never neither.
+
+(defn- claim!
+  "Removes the message from the unconsumed messages.
+   Returns true if the caller removed it, which means that the caller owns the message."
+  [unconsumed {:keys [promise]}]
+  (let [[old _] (swap-vals! unconsumed dissoc promise)]
+    (contains? old promise)))
 
 (defn- release-message
   "Makes a message which is received but will never be consumed visible again immediately,
    so that it can be received without waiting for its visibility timeout.
+   The caller must own the message. See claim!.
    Returns a channel which is closed when the request is completed."
   [{:keys [client queue-url]} {:keys [message promise]}]
   ;; stops the heartbeat of the message
@@ -62,7 +76,8 @@
            exceptional-poll-delay-ms
            message-chan
            receiver-enabled
-           stop-chan]}]
+           stop-chan
+           unconsumed]}]
   (let [req {:queue-url queue-url
              :max-number-of-messages receive-limit
              :wait-time-seconds long-polling-duration}]
@@ -80,25 +95,31 @@
                 (seq messages)
                 ;; The promise is delivered when the message is responded, raised or released.
                 ;; It tells the heartbeat of the message to stop.
-                (let [with-promise (map #(hash-map :message % :promise (promise)) messages)]
-                  ;; Heartbeats start before the messages are put into the message-chan,
-                  ;; because they may wait in its buffer longer than the visibility timeout.
-                  ;; The consumer may have been stopped during the long polling.
-                  ;; Then heartbeats are useless since the messages are released below.
-                  (when-not (stopped? stop-chan)
-                    (doseq [{:keys [message promise]} with-promise]
-                      (heartbeat* consumer promise message)))
-                  ;; Puts the messages one by one. It parks while the buffer is full,
-                  ;; which keeps the receiver from receiving more than workers can consume.
-                  (loop [[m & more :as ms] with-promise]
-                    (when m
-                      (if (a/>! message-chan m)
-                        (recur more)
-                        ;; >! returns false if the message-chan is closed, which means that
-                        ;; the consumer is stopped. Nobody consumes m and the rest any more,
-                        ;; so return them to the queue.
-                        (doseq [m ms]
-                          (release-message consumer m))))))
+                (let [with-promise (mapv #(hash-map :message % :promise (promise)) messages)]
+                  ;; Registers the messages as unconsumed before anything else,
+                  ;; so that -stop can release them wherever they are.
+                  (swap! unconsumed into (map (juxt :promise identity)) with-promise)
+                  (if (stopped? stop-chan)
+                    ;; The consumer was stopped during the long polling.
+                    ;; -stop may have finished before the messages were registered,
+                    ;; so release the ones which it did not take.
+                    (doseq [m with-promise]
+                      (when (claim! unconsumed m)
+                        (release-message consumer m)))
+                    (do
+                      ;; Heartbeats start before the messages are put into the message-chan,
+                      ;; because they may wait in its buffer longer than the visibility timeout.
+                      (doseq [{:keys [message promise]} with-promise]
+                        (heartbeat* consumer promise message))
+                      ;; Puts the messages one by one. It parks while the buffer is full,
+                      ;; which keeps the receiver from receiving more than workers can consume.
+                      ;; It gives up when the consumer is stopped. The messages which are not
+                      ;; put yet are released by -stop because they are registered as unconsumed.
+                      (loop [[m & more] with-promise]
+                        (when m
+                          (let [[_ port] (a/alts! [stop-chan [message-chan m]] :priority true)]
+                            (when (= message-chan port)
+                              (recur more))))))))
 
                 error
                 ;; Wakes up immediately when the consumer is stopped.
@@ -141,24 +162,28 @@
                         num-workers
                         message-chan
                         consume-chan
-                        stop-chan]}]
+                        stop-chan
+                        unconsumed]}]
   (dotimes [i num-workers]
     (a/go-loop []
       (when consume-chan
         ;; puts a sign which show a worker is now processing a message
         (a/>! consume-chan :consuming))
       ;; Workers take nothing after the consumer is stopped.
-      ;; Messages left in the message-chan are released by -stop.
       (let [[v port] (a/alts! [stop-chan message-chan] :priority true)]
         (when (and (= message-chan port) v)
-          (let [{:keys [message promise]} v
-                respond (partial respond* consumer promise message)
-                raise (partial raise* consumer promise message)]
-            (log/debugf "worker %s takes %s" i message)
-            (try
-              (consume message respond raise)
-              (catch Throwable _
-                (raise))))
+          ;; A take from the message-chan may have been committed just before the consumer is
+          ;; stopped, and -stop may have already taken the message to release it.
+          ;; So the worker consumes the message only if it gets the ownership.
+          (when (claim! unconsumed v)
+            (let [{:keys [message promise]} v
+                  respond (partial respond* consumer promise message)
+                  raise (partial raise* consumer promise message)]
+              (log/debugf "worker %s takes %s" i message)
+              (try
+                (consume message respond raise)
+                (catch Throwable _
+                  (raise)))))
           (recur))))))
 
 (defrecord Consumer
@@ -178,14 +203,16 @@
    heartbeat-timeout
    visibility-timeout-in-heartbeat
    receiver-enabled
-   stop-chan]
+   stop-chan
+   unconsumed]
   p/IConsumer
   (-start [this]
     (let [this (assoc this
                       :message-chan (a/chan message-channel-size)
                       :consume-chan (when (pos? consume-limit)
                                       (a/chan consume-limit))
-                      :stop-chan (a/promise-chan))]
+                      :stop-chan (a/promise-chan)
+                      :unconsumed (atom {}))]
       (start-workers this)
       (start-receivers this)
       this))
@@ -193,7 +220,8 @@
     ;; The order matters.
     ;; 1. The stop-chan must be the first. A closed channel keeps returning its buffered values,
     ;;    so workers would go on consuming them if the message-chan were closed before
-    ;;    they know the consumer is stopped.
+    ;;    they know the consumer is stopped. Receivers which register messages after this
+    ;;    see that the consumer is stopped and release the messages by themselves.
     (when stop-chan
       ;; wakes up every process waiting on the stop-chan
       (a/put! stop-chan true))
@@ -201,13 +229,13 @@
     (when consume-chan
       (a/close! consume-chan))
     (when message-chan
-      ;; 3. The message-chan must be closed before draining it. After that, a message is either
-      ;;    in the buffer, which is released here, or rejected by >!, which is released by the receiver.
-      (a/close! message-chan)
-      (let [releases (loop [acc []]
-                       (if-let [m (a/poll! message-chan)]
-                         (recur (conj acc (release-message this m)))
-                         acc))
+      (a/close! message-chan))
+    ;; 3. Takes all the unconsumed messages at once, wherever they are: in the buffer of the
+    ;;    message-chan, held by a receiver or just taken by a worker. Then releases them and
+    ;;    waits for the completion while the client is still available.
+    (when unconsumed
+      (let [[messages _] (reset-vals! unconsumed {})
+            releases (mapv #(release-message this %) (vals messages))
             all-released (a/go
                            (doseq [ch releases]
                              (a/<! ch)))]

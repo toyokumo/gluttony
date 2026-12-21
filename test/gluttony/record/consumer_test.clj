@@ -222,8 +222,9 @@
 
 (defn- fake-client
   "A client which returns `messages` at the first receive-message and nothing after that.
-   Calls are recorded into the `calls` atom."
-  [calls messages]
+   Calls are recorded into the `calls` atom.
+   change-message-visibility for the receipt handles in `slow-handles` takes 500 msecs."
+  [calls messages & [slow-handles]]
   (let [first? (atom true)]
     (reify p/ISqsClient
       (receive-message [_ _]
@@ -238,28 +239,33 @@
         (a/go {:error nil}))
       (change-message-visibility [_ {:keys [receipt-handle visibility-timeout]}]
         (swap! calls update :visibility conj [receipt-handle visibility-timeout])
-        (a/go {:error nil}))
+        (a/go
+          (when (contains? slow-handles receipt-handle)
+            (a/<! (a/timeout 500)))
+          (swap! calls update :visibility-done conj receipt-handle)
+          {:error nil}))
       (get-message-id [_ message] message)
       (get-recipient-handle [_ message] message)
       (stop [_]
         (swap! calls assoc :stopped? true)))))
 
 (defn- start-fake-consumer
-  [client consume]
-  (p/-start (new-consumer {:queue-url "https://ap..."
-                           :consume consume
-                           :client client
-                           :num-workers 1
-                           :num-receivers 1
-                           :message-channel-size 20
-                           :receive-limit 10
-                           :consume-limit 0
-                           :long-polling-duration 20
-                           :exceptional-poll-delay-ms 1000
-                           :receiver-enabled (atom true)})))
+  [client consume & [opts]]
+  (p/-start (new-consumer (merge {:queue-url "https://ap..."
+                                  :consume consume
+                                  :client client
+                                  :num-workers 1
+                                  :num-receivers 1
+                                  :message-channel-size 20
+                                  :receive-limit 10
+                                  :consume-limit 0
+                                  :long-polling-duration 20
+                                  :exceptional-poll-delay-ms 1000
+                                  :receiver-enabled (atom true)}
+                                 opts))))
 
 (def ^:private init-calls
-  {:receive 0 :deleted [] :visibility [] :stopped? false})
+  {:receive 0 :deleted [] :visibility [] :visibility-done #{} :stopped? false})
 
 (deftest stop-test
   (testing "Receivers stop even if they are disabled when the consumer is stopped"
@@ -276,6 +282,43 @@
         (a/<!! (a/timeout 1500))
         (is (= called (:receive @calls))
             "receivers do not call the client of the stopped consumer"))))
+
+  (testing "Messages which a receiver could not put into the full buffer are released before -stop returns"
+    (let [calls (atom init-calls)
+          messages (mapv #(str "m" %) (range 10))
+          consumed (atom [])
+          gate (promise)
+          consume (fn [message respond _]
+                    (swap! consumed conj message)
+                    ;; blocks the only worker
+                    @gate
+                    (respond))
+          ;; m0 is being consumed, m1 and m2 are in the buffer and the receiver holds the rest
+          consumer (start-fake-consumer (fake-client calls messages #{"m9"}) consume {:message-channel-size 2})]
+      (a/<!! (a/timeout 300))
+      (is (= ["m0"] @consumed))
+      (p/-stop consumer)
+      (is (= (set (map #(vector % 0) (rest messages)))
+             (set (:visibility @calls))))
+      (is (= (set (rest messages))
+             (:visibility-done @calls))
+          "-stop waits for the release of the messages held by the receiver, too")
+      (deliver gate true)
+      (a/<!! (a/timeout 500))
+      (is (= ["m0"] @consumed))))
+
+  (testing "A worker does not consume a message which is already taken by -stop"
+    (let [calls (atom init-calls)
+          consumed (atom [])
+          consumer (start-fake-consumer (fake-client calls []) (fn [message respond _]
+                                                                 (swap! consumed conj message)
+                                                                 (respond)))]
+      ;; This message is not registered as unconsumed, as if -stop had already taken it
+      ;; just after a worker committed to take it from the message-chan.
+      (a/>!! (:message-chan consumer) {:message "orphan" :promise (promise)})
+      (a/<!! (a/timeout 300))
+      (is (= [] @consumed))
+      (p/-stop consumer)))
 
   (testing "A busy worker does not consume the rest of the buffer after the consumer is stopped"
     (let [calls (atom init-calls)
