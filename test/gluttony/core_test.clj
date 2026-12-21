@@ -36,7 +36,7 @@
               :heartbeat nil
               :heartbeat-timeout nil
               :visibility-timeout-in-heartbeat nil}
-             (dissoc consumer :message-chan :receiver-enabled)))
+             (dissoc consumer :message-chan :receiver-enabled :stop-chan)))
       (stop-consumer consumer)))
 
   (testing "Give some options"
@@ -63,7 +63,7 @@
               :heartbeat 60
               :heartbeat-timeout 300
               :visibility-timeout-in-heartbeat 61}
-             (dissoc consumer :message-chan :consume-chan :receiver-enabled)))
+             (dissoc consumer :message-chan :consume-chan :receiver-enabled :stop-chan)))
       (stop-consumer consumer))))
 
 (deftest verify-work-of-receiver-and-worker

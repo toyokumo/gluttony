@@ -114,8 +114,12 @@
     (p/-start consumer)))
 
 (defn stop-consumer
-  "Takes a consumer created by start-consumer and stop all processes and the client if it is created
-   in start-consumer. This should be called to stopped consuming messages."
+  "Takes a consumer created by start-consumer and stop all processes and the client if it is not
+   given by you. This should be called to stop consuming messages.
+
+   Messages which are already received but not passed to the consume function yet are not consumed.
+   Their visibility timeout is set to 0 so that they can be received again immediately.
+   This function blocks until those requests are completed, 10 seconds at most."
   [^Consumer consumer]
   (p/-stop consumer))
 

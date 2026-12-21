@@ -192,7 +192,7 @@
 (deftest heartbeat-test
   (testing "Heartbeat stops when the consumer is stopped"
     (let [visibility-change-count (atom 0)
-          message-chan (a/chan)
+          stop-chan (a/promise-chan)
           client (reify p/ISqsClient
                    (receive-message [_ _] (a/go {:messages nil :error nil}))
                    (delete-message [_ _] (a/go {:error nil}))
@@ -207,15 +207,97 @@
                               :heartbeat 1
                               :heartbeat-timeout 60
                               :visibility-timeout-in-heartbeat 2
-                              :message-chan message-chan}
+                              :stop-chan stop-chan}
                              (promise)
                              "message")
       (a/<!! (a/timeout 1500))
       (let [called @visibility-change-count]
         (is (pos? called)
             "heartbeat extends the visibility timeout while the message is not handled")
-        ;; `-stop` closes the message-chan
-        (a/close! message-chan)
+        ;; `-stop` puts a value into the stop-chan
+        (a/put! stop-chan true)
         (a/<!! (a/timeout 1500))
         (is (= called @visibility-change-count)
             "heartbeat does not call the stopped client")))))
+
+(defn- fake-client
+  "A client which returns `messages` at the first receive-message and nothing after that.
+   Calls are recorded into the `calls` atom."
+  [calls messages]
+  (let [first? (atom true)]
+    (reify p/ISqsClient
+      (receive-message [_ _]
+        (swap! calls update :receive inc)
+        (a/go
+          (if (compare-and-set! first? true false)
+            {:messages messages :error nil}
+            (do (a/<! (a/timeout 100))
+                {:messages [] :error nil}))))
+      (delete-message [_ {:keys [receipt-handle]}]
+        (swap! calls update :deleted conj receipt-handle)
+        (a/go {:error nil}))
+      (change-message-visibility [_ {:keys [receipt-handle visibility-timeout]}]
+        (swap! calls update :visibility conj [receipt-handle visibility-timeout])
+        (a/go {:error nil}))
+      (get-message-id [_ message] message)
+      (get-recipient-handle [_ message] message)
+      (stop [_]
+        (swap! calls assoc :stopped? true)))))
+
+(defn- start-fake-consumer
+  [client consume]
+  (p/-start (new-consumer {:queue-url "https://ap..."
+                           :consume consume
+                           :client client
+                           :num-workers 1
+                           :num-receivers 1
+                           :message-channel-size 20
+                           :receive-limit 10
+                           :consume-limit 0
+                           :long-polling-duration 20
+                           :exceptional-poll-delay-ms 1000
+                           :receiver-enabled (atom true)})))
+
+(def ^:private init-calls
+  {:receive 0 :deleted [] :visibility [] :stopped? false})
+
+(deftest stop-test
+  (testing "Receivers stop even if they are disabled when the consumer is stopped"
+    (let [calls (atom init-calls)
+          consumer (start-fake-consumer (fake-client calls []) (fn [_ respond _] (respond)))]
+      (a/<!! (a/timeout 300))
+      (p/-disable-receivers consumer)
+      (a/<!! (a/timeout 300))
+      (p/-stop consumer)
+      (let [called (:receive @calls)]
+        (is (pos? called))
+        ;; If a receiver were still alive, it would start to receive again
+        (p/-enable-receivers consumer)
+        (a/<!! (a/timeout 1500))
+        (is (= called (:receive @calls))
+            "receivers do not call the client of the stopped consumer"))))
+
+  (testing "A busy worker does not consume the rest of the buffer after the consumer is stopped"
+    (let [calls (atom init-calls)
+          messages (mapv #(str "m" %) (range 10))
+          consumed (atom [])
+          gate (promise)
+          consume (fn [message respond _]
+                    (swap! consumed conj message)
+                    ;; blocks the only worker
+                    @gate
+                    (respond))
+          consumer (start-fake-consumer (fake-client calls messages) consume)]
+      (a/<!! (a/timeout 300))
+      (is (= ["m0"] @consumed))
+      (p/-stop consumer)
+      (is (= (set (map #(vector % 0) (rest messages)))
+             (set (:visibility @calls)))
+          "the visibility timeout of the buffered messages is set to 0 before -stop returns")
+      (is (true? (:stopped? @calls)))
+      (deliver gate true)
+      (a/<!! (a/timeout 500))
+      (is (= ["m0"] @consumed)
+          "buffered messages are not consumed")
+      (is (= ["m0"] (:deleted @calls))
+          "the message being consumed can still be responded"))))

@@ -1,6 +1,13 @@
 # Change Log
 
 ## [Unreleased]
+### Fixed
+* Fixed receivers not stopping when `stop-consumer` is called after `stop-receivers`.
+* Fixed messages left in the local buffer being consumed after `stop-consumer` is called.
+
+### Changed
+* `stop-consumer` sets the visibility timeout of messages left in the local buffer to 0,
+  so that they can be received again immediately. It blocks until those requests are completed (10 seconds at most).
 
 ## 0.6.142
 ### Fixed
