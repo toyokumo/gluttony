@@ -1,6 +1,8 @@
 # Change Log
 
 ## [Unreleased]
+
+## 0.8.183
 ### Added
 * Add `:stop-timeout-ms` option. `stop-consumer` waits for messages being processed, including the requests of
   `respond` and `raise`, and for the long polling in progress before stopping the client, for this duration at most.
