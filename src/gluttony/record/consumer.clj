@@ -82,9 +82,11 @@
 (defn- wait-for-in-progress
   "Blocks until nothing is in progress, stop-timeout-ms at most."
   [{:keys [in-progress stop-timeout-ms]}]
-  (let [deadline (+ (System/currentTimeMillis) (or stop-timeout-ms 0))]
+  ;; nanoTime is not affected by changes of the system clock.
+  (let [start (System/nanoTime)
+        elapsed-msecs #(quot (- (System/nanoTime) start) 1000000)]
     (while (and (seq @in-progress)
-                (< (System/currentTimeMillis) deadline))
+                (< (elapsed-msecs) (or stop-timeout-ms 0)))
       (Thread/sleep 50))
     (when-let [left (seq (distinct (vals @in-progress)))]
       (log/warnf "The consumer is stopped without waiting any more because %s msecs passed. in progress:%s"
