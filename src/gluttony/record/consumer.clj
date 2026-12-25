@@ -24,13 +24,13 @@
 
 (defn- heartbeat*
   "When heartbeat parameter is set, a heartbeat process start after the first heartbeat"
-  [{:keys [client queue-url heartbeat heartbeat-timeout visibility-timeout-in-heartbeat stop-chan]} p message]
+  [{:keys [client queue-url heartbeat heartbeat-timeout visibility-timeout-in-heartbeat heartbeat-stop-chan]} p message]
   (when heartbeat
     (let [heartbeat-msecs (* heartbeat 1000)
           start (System/currentTimeMillis)]
       (a/go-loop []
-        (let [[_ port] (a/alts! [stop-chan (a/timeout heartbeat-msecs)] :priority true)]
-          (when (and (not= stop-chan port)
+        (let [[_ port] (a/alts! [heartbeat-stop-chan (a/timeout heartbeat-msecs)] :priority true)]
+          (when (and (not= heartbeat-stop-chan port)
                      (not (realized? p))
                      (< (long (/ (- (System/currentTimeMillis) start) 1000)) heartbeat-timeout))
             (log/debugf "message-id:%s heartbeat" (p/get-message-id client message))
@@ -62,6 +62,35 @@
   [unconsumed {:keys [promise]}]
   (let [[old _] (swap-vals! unconsumed dissoc promise)]
     (contains? old promise)))
+
+;; What -stop waits for is kept in the `in-progress` atom of the consumer, only when :stop-timeout-ms is positive.
+;; It is a map of a key to a description for the log. There are three types of keys.
+;; [:consume promise] - until the consume function returns.
+;; [:request promise] - until the request of respond or raise, whichever is called first, is completed.
+;; [:receiver i]      - until the receiver finishes, after it released the messages received after -stop.
+
+(defn- begin!
+  [{:keys [in-progress stop-timeout-ms]} description & ks]
+  (when (pos? (or stop-timeout-ms 0))
+    (swap! in-progress into (map #(vector % description)) ks)))
+
+(defn- end!
+  [{:keys [in-progress]} & ks]
+  (when in-progress
+    (apply swap! in-progress dissoc ks)))
+
+(defn- wait-for-in-progress
+  "Blocks until nothing is in progress, stop-timeout-ms at most."
+  [{:keys [in-progress stop-timeout-ms]}]
+  ;; nanoTime is not affected by changes of the system clock.
+  (let [start (System/nanoTime)
+        elapsed-msecs #(quot (- (System/nanoTime) start) 1000000)]
+    (while (and (seq @in-progress)
+                (< (elapsed-msecs) (or stop-timeout-ms 0)))
+      (Thread/sleep 50))
+    (when-let [left (seq (distinct (vals @in-progress)))]
+      (log/warnf "The consumer is stopped without waiting any more because %s msecs passed. in progress:%s"
+                 stop-timeout-ms (pr-str left)))))
 
 (defn- release-message
   "Makes a message which is received but will never be consumed visible again immediately,
@@ -97,8 +126,11 @@
              :max-number-of-messages receive-limit
              :wait-time-seconds long-polling-duration}]
     (dotimes [i num-receivers]
+      (begin! consumer (str "receiver " i) [:receiver i])
       (a/go-loop []
-        (when-not (stopped? stop-chan)
+        (when-not (when (stopped? stop-chan)
+                    (end! consumer [:receiver i])
+                    true)
           (if @receiver-enabled
             (let [{:keys [messages error] :as res} (or (a/<! (p/receive-message client req))
                                                        ;; The channel is closed without a result.
@@ -122,9 +154,9 @@
                     ;; The consumer was stopped during the long polling.
                     ;; -stop may have finished before the messages were registered,
                     ;; so release the ones which it did not take.
-                    (doseq [m with-promise]
-                      (when (claim! unconsumed m)
-                        (release-message consumer m)))
+                    (doseq [ch (mapv #(release-message consumer %)
+                                     (filterv #(claim! unconsumed %) with-promise))]
+                      (a/<! ch))
                     (do
                       ;; Heartbeats start before the messages are put into the message-chan,
                       ;; because they may wait in its buffer longer than the visibility timeout.
@@ -154,7 +186,7 @@
           (recur))))))
 
 (defn- respond*
-  [{:keys [client queue-url consume-chan]} p message]
+  [{:as consumer :keys [client queue-url consume-chan]} p message]
   ;; deliver returns nil if the promise is already delivered, so only one caller sees true
   ;; even if respond and raise are called at the same time.
   (let [first-call? (some? (deliver p :respond))]
@@ -169,10 +201,12 @@
         (when error
           (warn-error error (format "message-id:%s could not be deleted. It will be received again after its visibility timeout."
                                     (p/get-message-id client message))))
+        (when first-call?
+          (end! consumer [:request p]))
         res))))
 
 (defn- raise*
-  [{:keys [client queue-url consume-chan]} p message & [retry-delay]]
+  [{:as consumer :keys [client queue-url consume-chan]} p message & [retry-delay]]
   ;; deliver returns nil if the promise is already delivered, so only one caller sees true
   ;; even if respond and raise are called at the same time.
   (let [first-call? (some? (deliver p :raise))]
@@ -189,6 +223,8 @@
         (when error
           (warn-error error (format "message-id:%s could not change its visibility timeout to %s. It will be received again after its current visibility timeout."
                                     (p/get-message-id client message) retry-delay)))
+        (when first-call?
+          (end! consumer [:request p]))
         res))))
 
 (defn- start-workers
@@ -209,7 +245,11 @@
           ;; A take from the message-chan may have been committed just before the consumer is
           ;; stopped, and -stop may have already taken the message to release it.
           ;; So the worker consumes the message only if it gets the ownership.
-          (when (claim! unconsumed v)
+          ;; It must be in progress before the claim. Otherwise -stop could miss the message.
+          (begin! consumer (p/get-message-id (:client consumer) (:message v))
+                  [:consume (:promise v)] [:request (:promise v)])
+          (if-not (claim! unconsumed v)
+            (end! consumer [:consume (:promise v)] [:request (:promise v)])
             (let [{:keys [message promise]} v
                   respond (partial respond* consumer promise message)
                   raise (partial raise* consumer promise message)]
@@ -223,7 +263,8 @@
                         (catch Throwable e
                           (log/errorf e "The consume function threw an exception for message-id:%s. The message is raised."
                                       (p/get-message-id (:client consumer) message))
-                          (raise)))))))
+                          (raise)))))
+              (end! consumer [:consume promise])))
           (recur))))))
 
 (defrecord Consumer
@@ -244,7 +285,10 @@
    visibility-timeout-in-heartbeat
    receiver-enabled
    stop-chan
-   unconsumed]
+   unconsumed
+   stop-timeout-ms
+   heartbeat-stop-chan
+   in-progress]
   p/IConsumer
   (-start [this]
     (let [this (assoc this
@@ -252,7 +296,9 @@
                       :consume-chan (when (pos? consume-limit)
                                       (a/chan consume-limit))
                       :stop-chan (a/promise-chan)
-                      :unconsumed (atom {}))]
+                      :unconsumed (atom {})
+                      :heartbeat-stop-chan (a/promise-chan)
+                      :in-progress (atom {}))]
       (start-workers this)
       (start-receivers this)
       this))
@@ -278,8 +324,12 @@
             releases (mapv #(release-message this %) (vals messages))
             all-released (a/go
                            (doseq [ch releases]
-                             (a/<! ch)))]
-        (a/alts!! [all-released (a/timeout release-timeout-msecs)])))
+                             (a/<! ch)))
+            timeout (a/timeout release-timeout-msecs)]
+        ;; The heartbeats of messages in progress continue in the meantime.
+        (wait-for-in-progress this)
+        (a/put! heartbeat-stop-chan true)
+        (a/alts!! [all-released timeout])))
     ;; 4. The client must be the last because releasing messages needs it.
     (when client
       (p/stop client)))
@@ -303,6 +353,7 @@
                  consume-limit
                  long-polling-duration
                  exceptional-poll-delay-ms
+                 stop-timeout-ms
                  heartbeat
                  heartbeat-timeout
                  visibility-timeout-in-heartbeat]}]
@@ -316,6 +367,8 @@
          (<= 0 consume-limit 1024)
          (<= 0 long-polling-duration 20)
          (pos? exceptional-poll-delay-ms)
+         ;; nil is the same as 0
+         (or (nil? stop-timeout-ms) (nat-int? stop-timeout-ms))
          (or (= nil heartbeat heartbeat-timeout)
              (and (integer? heartbeat) (integer? heartbeat-timeout)
                   (<= 1 heartbeat 43199) (<= 2 heartbeat-timeout 43200)

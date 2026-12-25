@@ -71,6 +71,10 @@
     :exceptional-poll-delay-ms       - when an error occurs while polling, a receiver waits for the
                                        number of ms until polling again.
                                        default: 10000 (10 seconds).
+    :stop-timeout-ms                 - how long (in milliseconds) stop-consumer waits for the messages being
+                                       processed and the long polling in progress. See stop-consumer.
+                                       It should be longer than :long-polling-duration.
+                                       default: 0, which means stop-consumer doesn't wait for them.
     :heartbeat                       - the interval (in seconds) at which the consumer extends the visibility
                                        timeout of a message, from when it is received until respond or raise
                                        is invoked for it. 1 to 43199.
@@ -105,6 +109,8 @@
                                   20)
         exceptional-poll-delay-ms (or (:exceptional-poll-delay-ms opts)
                                       10000)
+        stop-timeout-ms (or (:stop-timeout-ms opts)
+                            0)
         visibility-timeout-in-heartbeat (or (:visibility-timeout-in-heartbeat opts)
                                             (when (:heartbeat opts)
                                               (inc (:heartbeat opts))))
@@ -118,6 +124,7 @@
                                   :consume-limit consume-limit
                                   :long-polling-duration long-polling-duration
                                   :exceptional-poll-delay-ms exceptional-poll-delay-ms
+                                  :stop-timeout-ms stop-timeout-ms
                                   :heartbeat (:heartbeat opts)
                                   :heartbeat-timeout (:heartbeat-timeout opts)
                                   :visibility-timeout-in-heartbeat visibility-timeout-in-heartbeat
@@ -133,9 +140,17 @@
    This function blocks until those requests are completed, 10 seconds at most.
    Because of that, it MUST NOT be called inside a go block.
 
-   It doesn't wait for the consume functions in progress, and doesn't cancel the long polling in progress.
-   Messages which a long polling receives after the client is stopped stay invisible until their visibility
-   timeout. To prevent that, call stop-receivers and wait for :long-polling-duration seconds before this."
+   If :stop-timeout-ms of start-consumer is positive, this also waits for the following before stopping
+   the client, :stop-timeout-ms at most. The two waits run at the same time,
+   so this function blocks for the longer of 10 seconds and :stop-timeout-ms at most.
+   - Messages being processed: the consume function returns, respond or raise is called and its request is
+     completed. Their heartbeats continue in the meantime.
+   - The long polling in progress, which is not canceled. Messages received by it are returned to the queue.
+   When the time is up, message ids being processed are logged as a warning. Their threads are not interrupted.
+   In this case this function MUST NOT be called inside the consume function, because it would wait for itself.
+
+   If :stop-timeout-ms is 0 (default), it doesn't wait for them. Messages which a long polling receives after
+   the client is stopped stay invisible until their visibility timeout."
   [^Consumer consumer]
   (p/-stop consumer))
 

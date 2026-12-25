@@ -36,12 +36,11 @@ Gluttony doesn't depend on a specific AWS client library, so add the dependencie
     (raise 10))) ; makes the message received again 10 seconds later
 
 (def consumer
-  (gluttony/start-consumer "https://sqs.../my-queue.fifo" consume (g.client/make-client)))
+  (gluttony/start-consumer "https://sqs.../my-queue.fifo" consume (g.client/make-client)
+                           {:stop-timeout-ms 25000}))
 
 ;; when your application stops
-(gluttony/stop-receivers consumer)
-(Thread/sleep 20000) ; waits for the long polling in progress. See "Stopping a consumer"
-(gluttony/stop-consumer consumer)
+(gluttony/stop-consumer consumer) ; waits for messages being processed. See "Stopping a consumer"
 ```
 
 `make-client` takes an instance of `SqsAsyncClient` if you want to configure the client by yourself.
@@ -78,6 +77,7 @@ The consume function takes a message and two functions, `respond` and `raise`.
 | `:consume-limit` | 0 (no limit) | The number of messages processed at the same time. 0 to 1024. See "Concurrency". |
 | `:long-polling-duration` | 20 | How long a receiver waits for messages in seconds. 0 to 20. |
 | `:exceptional-poll-delay-ms` | 10000 | How long a receiver waits before polling again after an error, in milliseconds. |
+| `:stop-timeout-ms` | 0 (doesn't wait) | How long `stop-consumer` waits for messages being processed and the long polling in progress, in milliseconds. See "Stopping a consumer". |
 | `:heartbeat` | nil (disabled) | The interval in seconds of extending the visibility timeout of a message being processed. 1 to 43199. See "Heartbeat". |
 | `:heartbeat-timeout` | nil | How long the heartbeat of a message continues in seconds, counted from when the message is received. 2 to 43200. Required with `:heartbeat` and must be longer than it. |
 | `:visibility-timeout-in-heartbeat` | `:heartbeat` + 1 | The visibility timeout in seconds which a heartbeat sets. Must be longer than `:heartbeat`. |
@@ -115,17 +115,38 @@ Call `stop-consumer` when you no longer need the consumer.
 * Messages which are received but not passed to the consume function yet are returned to the queue
   by setting their visibility timeout to 0.
 * It blocks until those requests are completed, 10 seconds at most. Don't call it inside a `go` block.
-* It doesn't wait for the consume functions in progress.
 
-`stop-consumer` doesn't cancel the long polling in progress. Messages which a long polling receives after
-the client is stopped can't be returned to the queue, and they are not received again until their visibility timeout.
-To prevent that, call `stop-receivers` first and wait for `:long-polling-duration` seconds before `stop-consumer`,
-as the example at the top does. `start-receivers` makes the receivers poll again.
+By default it doesn't wait for messages being processed or the long polling in progress.
+Set `:stop-timeout-ms` to make it wait for the following before it stops the client. It is recommended in production.
+
+* Messages being processed, until the consume function returns, `respond` or `raise` is called
+  and its request to SQS is completed. Their heartbeats continue in the meantime.
+* The long polling in progress. Messages received by it are returned to the queue.
+  Without this, they are not received again until their visibility timeout.
+
+```clojure
+(gluttony/start-consumer queue-url consume client {:stop-timeout-ms 25000})
+```
+
+* Set it longer than `:long-polling-duration` and shorter than the time your environment gives before killing
+  the process, which is 30 seconds by default in Amazon ECS and Kubernetes.
+  If your messages take longer, extend that time as well.
+* The long polling is not canceled, so `stop-consumer` may take up to `:long-polling-duration` seconds
+  even if there are no messages.
+* When the time is up, it logs the ids of messages being processed and stops the client.
+  The threads of the consume function are not interrupted.
+* `stop-consumer` blocks for the longer of `:stop-timeout-ms` and the 10 seconds above at most, not the sum of them.
+* If neither `respond` nor `raise` is called for a message, `stop-consumer` waits until the time is up.
+* Don't call `stop-consumer` inside the consume function, because it would wait for itself.
+
+`stop-receivers` only stops receiving messages, and messages already received are still processed.
+`start-receivers` makes the receivers poll again.
 
 ### Logging
 Gluttony logs with [tools.logging](https://github.com/clojure/tools.logging).
 
-* WARN: errors of receiving messages, deleting a message and changing the visibility timeout.
+* WARN: errors of receiving messages, deleting a message and changing the visibility timeout,
+  and messages left when `:stop-timeout-ms` passes.
 * ERROR: an exception thrown by the consume function.
 
 See [API docs](https://cljdoc.org/d/toyokumo/gluttony/CURRENT) and [CHANGELOG](CHANGELOG.md) for more detail.

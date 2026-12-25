@@ -32,11 +32,13 @@
               :consume-limit 0
               :long-polling-duration 20
               :exceptional-poll-delay-ms 10000
+              :stop-timeout-ms 0
               :consume-chan nil
               :heartbeat nil
               :heartbeat-timeout nil
               :visibility-timeout-in-heartbeat nil}
-             (dissoc consumer :message-chan :receiver-enabled :stop-chan :unconsumed)))
+             (dissoc consumer :message-chan :receiver-enabled :stop-chan
+                     :unconsumed :heartbeat-stop-chan :in-progress)))
       (stop-consumer consumer)))
 
   (testing "Give some options"
@@ -47,6 +49,7 @@
                                     :message-channel-size 10
                                     :receive-limit 5
                                     :consume-limit 10
+                                    :stop-timeout-ms 1000
                                     :heartbeat 60
                                     :heartbeat-timeout 300})]
       (is (instance? Consumer consumer))
@@ -60,10 +63,12 @@
               :consume-limit 10
               :long-polling-duration 20
               :exceptional-poll-delay-ms 10000
+              :stop-timeout-ms 1000
               :heartbeat 60
               :heartbeat-timeout 300
               :visibility-timeout-in-heartbeat 61}
-             (dissoc consumer :message-chan :consume-chan :receiver-enabled :stop-chan :unconsumed)))
+             (dissoc consumer :message-chan :consume-chan :receiver-enabled :stop-chan
+                     :unconsumed :heartbeat-stop-chan :in-progress)))
       (stop-consumer consumer))))
 
 (deftest verify-work-of-receiver-and-worker

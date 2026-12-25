@@ -194,7 +194,20 @@
                          :heartbeat 60
                          :heartbeat-timeout 300
                          :visibility-timeout-in-heartbeat 59}))
-        "heartbeat is bigger than visibility-timeout-in-heartbeat")))
+        "heartbeat is bigger than visibility-timeout-in-heartbeat")
+    (is (thrown? AssertionError
+          (new-consumer {:queue-url "https://ap..."
+                         :consume (fn [_ _ _])
+                         :client client
+                         :num-workers 1
+                         :num-receivers 1
+                         :message-channel-size 10
+                         :receive-limit 10
+                         :consume-limit 0
+                         :long-polling-duration 20
+                         :exceptional-poll-delay-ms 1000
+                         :stop-timeout-ms -1}))
+        "stop-timeout-ms must not be negative")))
 
 (deftest heartbeat-test
   (testing "Heartbeat stops when the consumer is stopped"
@@ -214,14 +227,14 @@
                               :heartbeat 1
                               :heartbeat-timeout 60
                               :visibility-timeout-in-heartbeat 2
-                              :stop-chan stop-chan}
+                              :heartbeat-stop-chan stop-chan}
                              (promise)
                              "message")
       (a/<!! (a/timeout 1500))
       (let [called @visibility-change-count]
         (is (pos? called)
             "heartbeat extends the visibility timeout while the message is not handled")
-        ;; `-stop` puts a value into the stop-chan
+        ;; `-stop` puts a value into the heartbeat-stop-chan
         (a/put! stop-chan true)
         (a/<!! (a/timeout 1500))
         (is (= called @visibility-change-count)
@@ -422,6 +435,194 @@
   "with-log collects logs of all levels, so picks the ones to be checked."
   []
   (filter #(contains? #{:warn :error} (:level %)) (the-log)))
+
+(defn- recording-client
+  "A client which records the start and the end of the requests into the `events` atom in order.
+   `polls` is a coll of [msecs messages], which are the results of receive-message.
+   No message is received after that.
+   `request-msecs` is a map of how long the other requests take. The default is 100."
+  [events polls & [request-msecs]]
+  (let [polls (atom polls)
+        request (fn [& event]
+                  (swap! events conj (vec event))
+                  (a/go
+                    (a/<! (a/timeout (get request-msecs (first event) 100)))
+                    (swap! events conj (conj (vec event) :done))
+                    {:error nil}))]
+    (reify p/ISqsClient
+      (receive-message [_ _]
+        (let [[[[msecs messages]] _] (swap-vals! polls rest)]
+          (a/go
+            (a/<! (a/timeout (or msecs 100)))
+            {:messages messages :error nil})))
+      (delete-message [_ {:keys [receipt-handle]}]
+        (request :delete receipt-handle))
+      (change-message-visibility [_ {:keys [receipt-handle visibility-timeout]}]
+        (request :visibility receipt-handle visibility-timeout))
+      (get-message-id [_ message] message)
+      (get-recipient-handle [_ message] message)
+      (stop [_]
+        (swap! events conj [:stop])))))
+
+(defn- happened?
+  "Returns true if the event happened, before the client was stopped if it has been."
+  [events event]
+  (contains? (set (take-while #(not= [:stop] %) @events)) event))
+
+(deftest stop-timeout-test
+  (testing "-stop waits for the consume function in progress and its request, and releases the rest in the meantime"
+    (with-log
+      (let [events (atom [])
+            consumed (atom [])
+            gate (promise)
+            consumer (start-fake-consumer (recording-client events [[0 ["m0" "m1" "m2"]]])
+                                          (fn [message respond _]
+                                            (swap! consumed conj message)
+                                            @gate
+                                            (respond))
+                                          {:stop-timeout-ms 5000})
+            _ (is (true? (wait-until #(seq @consumed))))
+            stopped (future (p/-stop consumer))]
+        (is (true? (wait-until #(and (happened? events [:visibility "m1" 0 :done])
+                                     (happened? events [:visibility "m2" 0 :done]))))
+            "buffered messages are released without waiting for the message in progress")
+        (is (= :waiting (deref stopped 300 :waiting)))
+        (deliver gate true)
+        (is (not= :waiting (deref stopped 2000 :waiting)))
+        (is (= ["m0"] @consumed))
+        (is (happened? events [:delete "m0" :done]))
+        (is (= [:stop] (last @events)))
+        (is (= [] (warnings-and-errors))))))
+
+  (testing "-stop waits for respond which is called after the consume function returns"
+    (let [events (atom [])
+          respond-fn (promise)
+          consumer (start-fake-consumer (recording-client events [[0 ["m0"]]])
+                                        (fn [_ respond _] (deliver respond-fn respond))
+                                        {:stop-timeout-ms 5000 :consume-limit 1})
+          respond (deref respond-fn 1000 nil)
+          stopped (future (p/-stop consumer))]
+      (is (= :waiting (deref stopped 500 :waiting)))
+      (is (= {:error nil} (a/<!! (respond)))
+          "respond returns the result of the request")
+      (is (not= :waiting (deref stopped 2000 :waiting)))
+      (is (happened? events [:delete "m0" :done]))))
+
+  (testing "-stop waits for the request of whichever of respond and raise is called first"
+    (let [events (atom [])
+          started (promise)
+          consumer (start-fake-consumer (recording-client events [[0 ["m0"]]] {:delete 500 :visibility 10})
+                                        (fn [_ respond _]
+                                          (respond)
+                                          (deliver started true)
+                                          ;; raise is called, whose request is completed before that of respond
+                                          (throw (ex-info "something wrong" {})))
+                                        {:stop-timeout-ms 5000})]
+      (is (true? (deref started 1000 nil)))
+      (p/-stop consumer)
+      (is (happened? events [:visibility "m0" 0 :done]))
+      (is (happened? events [:delete "m0" :done]))))
+
+  (testing "-stop waits for the consume function to return even if respond is already called"
+    (let [events (atom [])
+          responded (promise)
+          returned? (atom false)
+          consumer (start-fake-consumer (recording-client events [[0 ["m0"]]] {:delete 10})
+                                        (fn [_ respond _]
+                                          (a/<!! (respond))
+                                          (deliver responded true)
+                                          (Thread/sleep 500)
+                                          (reset! returned? true))
+                                        {:stop-timeout-ms 5000})]
+      (is (true? (deref responded 1000 nil)))
+      (p/-stop consumer)
+      (is (true? @returned?))))
+
+  (testing "Heartbeats of a message in progress continue while -stop waits, and stop after that"
+    (let [events (atom [])
+          started (promise)
+          num-heartbeats (fn [] (count (filter #{[:visibility "m0" 2]} @events)))
+          consumer (start-fake-consumer (recording-client events [[0 ["m0"]]])
+                                        ;; never calls respond or raise
+                                        (fn [_ _ _] (deliver started true))
+                                        {:stop-timeout-ms 2500
+                                         :heartbeat 1
+                                         :heartbeat-timeout 60
+                                         :visibility-timeout-in-heartbeat 2})]
+      (is (true? (deref started 1000 nil)))
+      (is (zero? (num-heartbeats)))
+      (p/-stop consumer)
+      (let [n (num-heartbeats)]
+        (is (<= 2 n))
+        (a/<!! (a/timeout 1300))
+        (is (= n (num-heartbeats))))))
+
+  (testing "-stop waits for the long polling in progress and the release of messages received by it"
+    (let [events (atom [])
+          consumed (atom [])
+          consumer (start-fake-consumer (recording-client events [[600 ["m0" "m1"]]])
+                                        (fn [message respond _]
+                                          (swap! consumed conj message)
+                                          (respond))
+                                        {:stop-timeout-ms 5000})]
+      (a/<!! (a/timeout 100))
+      (p/-stop consumer)
+      (is (happened? events [:visibility "m0" 0 :done]))
+      (is (happened? events [:visibility "m1" 0 :done]))
+      (is (= [:stop] (last @events)))
+      (is (= [] @consumed))))
+
+  (testing "-stop gives up waiting after stop-timeout-ms with a warning"
+    (with-log
+      (let [events (atom [])
+            started (promise)
+            gate (promise)
+            consumer (start-fake-consumer (recording-client events [[0 ["m0"]] [3000 []]])
+                                          (fn [_ respond _]
+                                            (deliver started true)
+                                            @gate
+                                            (respond))
+                                          {:stop-timeout-ms 500})
+            _ (deref started 1000 nil)
+            start (System/currentTimeMillis)]
+        (p/-stop consumer)
+        (is (<= 450 (- (System/currentTimeMillis) start) 1500))
+        (is (= [[:stop]] @events))
+        (is (logged? logger-ns :warn
+                     #"500 msecs passed. in progress:\(.*\"m0\""))
+        (deliver gate true))))
+
+  (testing "-stop does not wait when stop-timeout-ms is 0"
+    (with-log
+      (let [events (atom [])
+            started (promise)
+            gate (promise)
+            consumer (start-fake-consumer (recording-client events [[0 ["m0"]] [3000 []]])
+                                          (fn [_ respond _]
+                                            (deliver started true)
+                                            @gate
+                                            (respond))
+                                          {:stop-timeout-ms 0})
+            _ (deref started 1000 nil)
+            start (System/currentTimeMillis)]
+        (is (= {} @(:in-progress consumer))
+            "messages in progress are not kept")
+        (p/-stop consumer)
+        (is (< (- (System/currentTimeMillis) start) 400))
+        (is (= [[:stop]] @events))
+        (is (= [] (warnings-and-errors)))
+        (deliver gate true))))
+
+  (testing "Messages which are done are not kept"
+    (let [events (atom [])
+          messages (mapv #(str "m" %) (range 10))
+          consumer (start-fake-consumer (recording-client events [[0 messages]] {:delete 10 :visibility 10})
+                                        (fn [message respond raise]
+                                          (if (= "m0" message) (raise) (respond)))
+                                        {:stop-timeout-ms 5000})]
+      (is (true? (wait-until #(= 10 (count (filter (comp #{:done} peek) @events))))))
+      (is (true? (wait-until #(= [[:receiver 0]] (keys @(:in-progress consumer))))))
+      (p/-stop consumer))))
 
 (deftest blocking-consume-test
   (testing "The consume function can perform blocking operations"
@@ -626,7 +827,7 @@
                                 :heartbeat 1
                                 :heartbeat-timeout 60
                                 :visibility-timeout-in-heartbeat 2
-                                :stop-chan stop-chan}
+                                :heartbeat-stop-chan stop-chan}
                                p
                                "m0")
         (is (true? (deref started 2000 :timeout)))
@@ -648,7 +849,7 @@
                                 :heartbeat 1
                                 :heartbeat-timeout 60
                                 :visibility-timeout-in-heartbeat 2
-                                :stop-chan stop-chan}
+                                :heartbeat-stop-chan stop-chan}
                                p
                                "m0")
         (a/<!! (a/timeout 1300))
